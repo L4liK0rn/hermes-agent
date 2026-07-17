@@ -17,6 +17,7 @@ The parent's context only sees the delegation call and the summary result,
 never the child's intermediate tool calls or reasoning.
 """
 
+import copy
 import enum
 import contextvars
 import json
@@ -1208,6 +1209,9 @@ def _build_child_agent(
     # ACP transport overrides from trusted delegation config.
     override_acp_command: Optional[str] = None,
     override_acp_args: Optional[List[str]] = None,
+    # Per-task reasoning selected by the parent model, after allowlist
+    # validation in delegate_task(). None keeps the config/parent fallback.
+    requested_reasoning_effort: Optional[str] = None,
     # Per-call role controlling whether the child can further delegate.
     # 'leaf' (default) cannot; 'orchestrator' retains the delegation
     # toolset subject to depth/kill-switch bounds applied below.
@@ -1432,7 +1436,8 @@ def _build_child_agent(
         effective_provider = "copilot-acp"
         effective_api_mode = "chat_completions"
 
-    # Resolve reasoning config: delegation override > parent inherit
+    # Resolve reasoning config: validated per-task request > delegation
+    # override > parent inherit.
     parent_reasoning = getattr(parent_agent, "reasoning_config", None)
     child_reasoning = parent_reasoning
     try:
@@ -1440,16 +1445,21 @@ def _build_child_agent(
         # False (``reasoning_effort: false``) to "" and inherit the parent
         # instead of disabling thinking for children.
         delegation_effort = delegation_cfg.get("reasoning_effort")
-        if delegation_effort or delegation_effort is False:
+        selected_effort = (
+            requested_reasoning_effort
+            if requested_reasoning_effort is not None
+            else delegation_effort
+        )
+        if selected_effort or selected_effort is False:
             from hermes_constants import parse_reasoning_effort
 
-            parsed = parse_reasoning_effort(delegation_effort)
+            parsed = parse_reasoning_effort(selected_effort)
             if parsed is not None:
                 child_reasoning = parsed
             else:
                 logger.warning(
-                    "Unknown delegation.reasoning_effort '%s', inheriting parent level",
-                    delegation_effort,
+                    "Unknown delegated reasoning_effort '%s', inheriting parent level",
+                    selected_effort,
                 )
     except Exception as exc:
         logger.debug("Could not load delegation reasoning_effort: %s", exc)
@@ -1551,6 +1561,14 @@ def _build_child_agent(
     # Stash the post-degrade role for introspection (leaf if the
     # kill switch or depth bounded the caller's requested role).
     child._delegate_role = effective_role
+    if isinstance(child_reasoning, dict):
+        child._delegate_reasoning_effort = (
+            "none"
+            if child_reasoning.get("enabled") is False
+            else child_reasoning.get("effort")
+        )
+    else:
+        child._delegate_reasoning_effort = None
     # Stash subagent identity for nested-delegation event propagation and
     # for _run_single_child / interrupt_subagent to look up by id.
     child._subagent_id = subagent_id
@@ -2387,6 +2405,7 @@ def _run_single_child(
             "api_calls": api_calls,
             "duration_seconds": duration,
             "model": _model if isinstance(_model, str) else None,
+            "reasoning_effort": getattr(child, "_delegate_reasoning_effort", None),
             "exit_reason": exit_reason,
             "tokens": {
                 "input": (
@@ -2775,12 +2794,82 @@ def _recover_tasks_from_json_string(
     return parsed, None
 
 
+def _get_model_routing_config(cfg: dict) -> tuple[bool, List[str], List[str]]:
+    """Return the operator-controlled per-task routing policy.
+
+    The model may choose only values explicitly allowlisted here. Provider,
+    endpoint and credentials remain outside the model-facing tool schema.
+    """
+    raw = cfg.get("model_routing") or {}
+    if not isinstance(raw, dict):
+        return False, [], []
+
+    enabled = is_truthy_value(raw.get("enabled"), default=False)
+    models = [
+        str(value).strip()
+        for value in (raw.get("allowed_models") or [])
+        if isinstance(value, str) and value.strip()
+    ]
+    efforts = [
+        str(value).strip().lower()
+        for value in (raw.get("allowed_reasoning_efforts") or [])
+        if isinstance(value, str) and value.strip()
+    ]
+    return enabled, list(dict.fromkeys(models)), list(dict.fromkeys(efforts))
+
+
+def _validate_delegation_route(
+    cfg: dict,
+    model: Any,
+    reasoning_effort: Any,
+    *,
+    task_index: int,
+) -> tuple[Optional[str], Optional[str], Optional[str]]:
+    """Validate a model-selected route, returning normalized values + error."""
+    if model is None and reasoning_effort is None:
+        return None, None, None
+
+    enabled, allowed_models, allowed_efforts = _get_model_routing_config(cfg)
+    if not enabled:
+        return None, None, (
+            f"Task {task_index}: per-subagent model routing is disabled by the operator."
+        )
+
+    normalized_model: Optional[str] = None
+    if model is not None:
+        if not isinstance(model, str) or not model.strip():
+            return None, None, f"Task {task_index}: model must be a non-empty string."
+        normalized_model = model.strip()
+        if normalized_model not in allowed_models:
+            return None, None, (
+                f"Task {task_index}: model '{normalized_model}' is not allowed. "
+                f"Allowed models: {', '.join(allowed_models) or '(none)'}."
+            )
+
+    normalized_effort: Optional[str] = None
+    if reasoning_effort is not None:
+        if not isinstance(reasoning_effort, str) or not reasoning_effort.strip():
+            return None, None, (
+                f"Task {task_index}: reasoning_effort must be a non-empty string."
+            )
+        normalized_effort = reasoning_effort.strip().lower()
+        if normalized_effort not in allowed_efforts:
+            return None, None, (
+                f"Task {task_index}: reasoning_effort '{normalized_effort}' is not allowed. "
+                f"Allowed levels: {', '.join(allowed_efforts) or '(none)'}."
+            )
+
+    return normalized_model, normalized_effort, None
+
+
 def delegate_task(
     goal: Optional[str] = None,
     context: Optional[str] = None,
     tasks: Optional[List[Dict[str, Any]]] = None,
     max_iterations: Optional[int] = None,
     role: Optional[str] = None,
+    model: Optional[str] = None,
+    reasoning_effort: Optional[str] = None,
     background: Optional[bool] = None,
     parent_agent=None,
 ) -> str:
@@ -2788,13 +2877,15 @@ def delegate_task(
     Spawn one or more child agents to handle delegated tasks.
 
     Supports two modes:
-      - Single: provide goal (+ optional context and role)
-      - Batch:  provide tasks array [{goal, context, role}, ...]
+      - Single: provide goal (+ optional context, role, model, reasoning_effort)
+      - Batch:  provide tasks array [{goal, context, role, model,
+        reasoning_effort}, ...]
 
     The 'role' parameter controls whether a child can further delegate:
     'leaf' (default) cannot; 'orchestrator' retains the delegation
     toolset and can spawn its own workers, bounded by
-    delegation.max_spawn_depth.  Per-task role beats the top-level one.
+    delegation.max_spawn_depth. Per-task role/model/reasoning overrides beat
+    top-level values. Model routing is constrained by operator allowlists.
 
     Returns JSON with results array, one entry per task.
     """
@@ -2880,14 +2971,24 @@ def delegate_task(
             )
         task_list = tasks
     elif goal and isinstance(goal, str) and goal.strip():
-        task_list = [{"goal": goal, "context": context, "role": top_role}]
+        task_list = [
+            {
+                "goal": goal,
+                "context": context,
+                "role": top_role,
+                "model": model,
+                "reasoning_effort": reasoning_effort,
+            }
+        ]
     else:
         return tool_error("Provide either 'goal' (single task) or 'tasks' (batch).")
 
     if not task_list:
         return tool_error("No tasks provided.")
 
-    # Validate each task has a goal
+    # Validate each task and resolve its allowlisted route. Per-task values
+    # beat top-level defaults in batch mode; omitted values preserve the
+    # existing config/parent inheritance path.
     for i, task in enumerate(task_list):
         if not isinstance(task, dict):
             return tool_error(
@@ -2895,6 +2996,18 @@ def delegate_task(
             )
         if not task.get("goal", "").strip():
             return tool_error(f"Task {i} is missing a 'goal'.")
+        selected_model = task.get("model", model)
+        selected_effort = task.get("reasoning_effort", reasoning_effort)
+        normalized_model, normalized_effort, route_error = _validate_delegation_route(
+            cfg,
+            selected_model,
+            selected_effort,
+            task_index=i,
+        )
+        if route_error:
+            return tool_error(route_error)
+        task["_resolved_model"] = normalized_model
+        task["_resolved_reasoning_effort"] = normalized_effort
 
     overall_start = time.monotonic()
     results = []
@@ -2947,7 +3060,7 @@ def delegate_task(
             # Subagents always inherit the parent's toolsets; the model
             # cannot choose or narrow them (no model-facing toolsets arg).
             toolsets=None,
-            model=creds["model"],
+            model=t.get("_resolved_model") or creds["model"],
             max_iterations=effective_max_iter,
             task_count=n_tasks,
             parent_agent=parent_agent,
@@ -2959,6 +3072,7 @@ def delegate_task(
             override_max_tokens=creds.get("max_output_tokens"),
             override_acp_command=creds.get("command"),
             override_acp_args=creds.get("args"),
+            requested_reasoning_effort=t.get("_resolved_reasoning_effort"),
             role=effective_role,
         )
         # Tee the child's progress events into its live transcript log.
@@ -3322,7 +3436,11 @@ def delegate_task(
             # parent's toolsets (no model-facing toolsets arg).
             toolsets=None,
             role=top_role,
-            model=creds["model"],
+            model=(
+                next(iter({getattr(c, "model", None) for c in _child_agents}), None)
+                if len({getattr(c, "model", None) for c in _child_agents}) == 1
+                else "mixed"
+            ),
             session_key=_session_key,
             origin_ui_session_id=_origin_ui_session_id,
             origin_session_id=_wake_sid,
@@ -3669,6 +3787,12 @@ def _build_top_level_description() -> str:
         orchestrator_on = _get_orchestrator_enabled()
     except Exception:
         orchestrator_on = True
+    try:
+        routing_enabled, allowed_models, allowed_efforts = _get_model_routing_config(
+            _load_config()
+        )
+    except Exception:
+        routing_enabled, allowed_models, allowed_efforts = False, [], []
 
     if max_depth >= 2 and orchestrator_on:
         nesting_clause = (
@@ -3690,6 +3814,26 @@ def _build_top_level_description() -> str:
             f"(max_spawn_depth={max_depth}): every child is a leaf and "
             f"cannot delegate further. Raise delegation.max_spawn_depth in "
             f"config.yaml to enable nesting."
+        )
+
+    if routing_enabled and allowed_models and allowed_efforts:
+        routing_clause = (
+            "Per-subagent routing IS enabled. You may set model and "
+            "reasoning_effort at the top level or per task. Allowed models: "
+            f"{', '.join(allowed_models)}. Allowed reasoning levels: "
+            f"{', '.join(allowed_efforts)}. Choose the lowest-cost route that "
+            "can reliably complete the task: Luna low/medium for simple, "
+            "repetitive extraction, formatting, and execution; Terra medium "
+            "for routine implementation and analysis; Terra high for complex "
+            "multi-step work needing stronger verification; Sol high/xhigh "
+            "for architecture, strategy, ambiguity, high-stakes review, and "
+            "hard debugging; Sol max only for the hardest quality-first work. "
+            "Do not escalate merely because a task is long."
+        )
+    else:
+        routing_clause = (
+            "Per-subagent model/reasoning selection is disabled. Children "
+            "inherit the configured delegation route or the parent."
         )
 
     return (
@@ -3752,7 +3896,7 @@ def _build_top_level_description() -> str:
         f"Orchestrators are bounded by max_spawn_depth={max_depth} for this "
         f"user and can be disabled globally via "
         "delegation.orchestrator_enabled=false.\n"
-        "- Subagent model is NOT selectable per call: children inherit the parent model (plus its fallback chain) unless you pin all subagents to a model via delegation.provider / delegation.model in config.yaml.\n"
+        f"- {routing_clause}\n"
         "- Each subagent gets its own terminal session (separate working directory and state).\n"
         "- Results are always returned as an array, one entry per task."
     )
@@ -3768,7 +3912,8 @@ def _build_tasks_param_description() -> str:
         f"Batch mode: tasks to run in parallel (up to {max_children} for this "
         f"user, set via delegation.max_concurrent_children). Each gets "
         "its own subagent with isolated context and terminal session. "
-        "When provided, top-level goal/context/role are ignored."
+        "When provided, top-level goal/context are ignored; top-level model, "
+        "reasoning_effort, and role act as defaults that per-task values override."
     )
 
 
@@ -3816,15 +3961,22 @@ def _build_dynamic_schema_overrides() -> dict:
     get_definitions() pass rewrites the description fields to the user's
     actual limits.
     """
-    overrides_params = {
-        **DELEGATE_TASK_SCHEMA["parameters"],
-    }
-    # Deep-copy properties so we don't mutate the static schema dict.
-    overrides_params["properties"] = {
-        k: dict(v) for k, v in DELEGATE_TASK_SCHEMA["parameters"]["properties"].items()
-    }
+    overrides_params = copy.deepcopy(DELEGATE_TASK_SCHEMA["parameters"])
     overrides_params["properties"]["tasks"]["description"] = _build_tasks_param_description()
     overrides_params["properties"]["role"]["description"] = _build_role_param_description()
+
+    routing_enabled, allowed_models, allowed_efforts = _get_model_routing_config(
+        _load_config()
+    )
+    task_props = overrides_params["properties"]["tasks"]["items"]["properties"]
+    if routing_enabled and allowed_models and allowed_efforts:
+        for props in (overrides_params["properties"], task_props):
+            props["model"]["enum"] = allowed_models
+            props["reasoning_effort"]["enum"] = allowed_efforts
+    else:
+        for props in (overrides_params["properties"], task_props):
+            props.pop("model", None)
+            props.pop("reasoning_effort", None)
 
     return {
         "description": _build_top_level_description(),
@@ -3866,6 +4018,20 @@ DELEGATE_TASK_SCHEMA = {
                     "specific you are, the better the subagent performs."
                 ),
             },
+            "model": {
+                "type": "string",
+                "description": (
+                    "Allowlisted model for the child. In batch mode this is "
+                    "the default; a per-task value overrides it."
+                ),
+            },
+            "reasoning_effort": {
+                "type": "string",
+                "description": (
+                    "Allowlisted reasoning level for the child. In batch mode "
+                    "this is the default; a per-task value overrides it."
+                ),
+            },
             "tasks": {
                 "type": "array",
                 "items": {
@@ -3875,6 +4041,14 @@ DELEGATE_TASK_SCHEMA = {
                         "context": {
                             "type": "string",
                             "description": "Task-specific context",
+                        },
+                        "model": {
+                            "type": "string",
+                            "description": "Per-task model override",
+                        },
+                        "reasoning_effort": {
+                            "type": "string",
+                            "description": "Per-task reasoning level override",
                         },
                         "role": {
                             "type": "string",
@@ -3965,6 +4139,8 @@ registry.register(
         tasks=_strip_model_hidden_task_fields(args.get("tasks")),
         max_iterations=args.get("max_iterations"),
         role=args.get("role"),
+        model=args.get("model"),
+        reasoning_effort=args.get("reasoning_effort"),
         background=_model_background_value(args, kw.get("parent_agent")),
         parent_agent=kw.get("parent_agent"),
     ),

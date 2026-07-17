@@ -286,6 +286,18 @@ def _is_manual_source(source: str) -> bool:
     return normalized == SOURCE_MANUAL or normalized.startswith(f"{SOURCE_MANUAL}:")
 
 
+def _codex_refresh_is_externally_managed(entry: PooledCredential) -> bool:
+    """Keep COO fan-out access-only credentials out of OAuth refresh flows.
+
+    Their source process replaces the access token. Hermes must neither mark
+    the entry exhausted for lacking a refresh token nor try to rotate one.
+    """
+    return (
+        entry.provider == "openai-codex"
+        and (entry.source or "").strip().lower() == "manual:coo_fanout_access"
+    )
+
+
 def _exhausted_ttl(error_code: Optional[int]) -> int:
     """Return cooldown seconds based on the HTTP status that caused exhaustion."""
     if error_code == 401:
@@ -1124,6 +1136,12 @@ class CredentialPool:
             logger.debug("Failed to sync %s pool entry back to auth store: %s", self.provider, exc)
 
     def _refresh_entry(self, entry: PooledCredential, *, force: bool) -> Optional[PooledCredential]:
+        if _codex_refresh_is_externally_managed(entry):
+            logger.debug(
+                "Skipping Hermes refresh for externally managed Codex credential %s",
+                entry.id,
+            )
+            return None
         if entry.auth_type != AUTH_TYPE_OAUTH or not entry.refresh_token:
             if force:
                 self._mark_exhausted(entry, None)
@@ -1574,6 +1592,8 @@ class CredentialPool:
                 return False
             return int(entry.expires_at_ms) <= int(time.time() * 1000) + 120_000
         if self.provider == "openai-codex":
+            if _codex_refresh_is_externally_managed(entry):
+                return False
             return _codex_access_token_is_expiring(
                 entry.access_token,
                 CODEX_ACCESS_TOKEN_REFRESH_SKEW_SECONDS,

@@ -30,6 +30,8 @@ from tools.delegate_tool import (
     _strip_blocked_tools,
     _resolve_child_credential_pool,
     _resolve_delegation_credentials,
+    _inherit_parent_base_url,
+    _build_dynamic_schema_overrides,
 )
 
 
@@ -1100,6 +1102,149 @@ class TestDelegationReasoningEffort(unittest.TestCase):
         call_kwargs = MockAgent.call_args[1]
         self.assertEqual(call_kwargs["reasoning_config"], {"enabled": True, "effort": "low"})
 
+    @patch("tools.delegate_tool._load_config")
+    @patch("run_agent.AIAgent")
+    def test_override_reasoning_effort_none_disables(self, MockAgent, mock_cfg):
+        """delegation.reasoning_effort: 'none' disables thinking for subagents."""
+        mock_cfg.return_value = {"max_iterations": 50, "reasoning_effort": "none"}
+        MockAgent.return_value = MagicMock()
+        parent = _make_mock_parent()
+        parent.reasoning_config = {"enabled": True, "effort": "high"}
+
+        _build_child_agent(
+            task_index=0, goal="test", context=None, toolsets=None,
+            model=None, max_iterations=50, parent_agent=parent,
+            task_count=1,
+        )
+        call_kwargs = MockAgent.call_args[1]
+        self.assertEqual(call_kwargs["reasoning_config"], {"enabled": False})
+
+    @patch("tools.delegate_tool._load_config")
+    @patch("run_agent.AIAgent")
+    def test_invalid_reasoning_effort_falls_back_to_parent(self, MockAgent, mock_cfg):
+        """Invalid delegation.reasoning_effort falls back to parent's config."""
+        mock_cfg.return_value = {"max_iterations": 50, "reasoning_effort": "banana"}
+        MockAgent.return_value = MagicMock()
+        parent = _make_mock_parent()
+        parent.reasoning_config = {"enabled": True, "effort": "medium"}
+
+        _build_child_agent(
+            task_index=0, goal="test", context=None, toolsets=None,
+            model=None, max_iterations=50, parent_agent=parent,
+            task_count=1,
+        )
+        call_kwargs = MockAgent.call_args[1]
+        self.assertEqual(call_kwargs["reasoning_config"], {"enabled": True, "effort": "medium"})
+
+
+class TestPerSubagentModelRouting(unittest.TestCase):
+    ROUTING_CFG = {
+        "max_iterations": 50,
+        "model_routing": {
+            "enabled": True,
+            "allowed_models": [
+                "gpt-5.6-sol",
+                "gpt-5.6-terra",
+                "gpt-5.6-luna",
+            ],
+            "allowed_reasoning_efforts": [
+                "none", "low", "medium", "high", "xhigh", "max"
+            ],
+        },
+    }
+
+    @patch("tools.delegate_tool._load_config")
+    def test_dynamic_schema_exposes_only_operator_allowlists(self, mock_cfg):
+        mock_cfg.return_value = self.ROUTING_CFG
+        schema = _build_dynamic_schema_overrides()["parameters"]["properties"]
+
+        self.assertEqual(
+            schema["model"]["enum"],
+            self.ROUTING_CFG["model_routing"]["allowed_models"],
+        )
+        self.assertEqual(
+            schema["reasoning_effort"]["enum"],
+            self.ROUTING_CFG["model_routing"]["allowed_reasoning_efforts"],
+        )
+        task_props = schema["tasks"]["items"]["properties"]
+        self.assertEqual(task_props["model"]["enum"], schema["model"]["enum"])
+        self.assertEqual(
+            task_props["reasoning_effort"]["enum"],
+            schema["reasoning_effort"]["enum"],
+        )
+
+    @patch("tools.delegate_tool._load_config")
+    def test_dynamic_schema_hides_routing_when_disabled(self, mock_cfg):
+        mock_cfg.return_value = {"model_routing": {"enabled": False}}
+        schema = _build_dynamic_schema_overrides()["parameters"]["properties"]
+
+        self.assertNotIn("model", schema)
+        self.assertNotIn("reasoning_effort", schema)
+        task_props = schema["tasks"]["items"]["properties"]
+        self.assertNotIn("model", task_props)
+        self.assertNotIn("reasoning_effort", task_props)
+
+    @patch("tools.delegate_tool._resolve_delegation_credentials")
+    @patch("tools.delegate_tool._load_config")
+    def test_unknown_model_is_rejected_fail_closed(self, mock_cfg, mock_creds):
+        mock_cfg.return_value = self.ROUTING_CFG
+        mock_creds.return_value = {
+            "model": None, "provider": None, "base_url": None,
+            "api_key": None, "api_mode": None,
+        }
+        result = json.loads(
+            delegate_task(
+                goal="test",
+                model="unapproved-model",
+                parent_agent=_make_mock_parent(),
+            )
+        )
+        self.assertIn("error", result)
+        self.assertIn("not allowed", result["error"])
+
+    @patch("tools.delegate_tool._resolve_delegation_credentials")
+    @patch("tools.delegate_tool._load_config")
+    def test_batch_task_route_overrides_top_level_defaults(self, mock_cfg, mock_creds):
+        mock_cfg.return_value = self.ROUTING_CFG
+        mock_creds.return_value = {
+            "model": None, "provider": None, "base_url": None,
+            "api_key": None, "api_mode": None,
+        }
+        parent = _make_mock_parent()
+
+        with patch("tools.delegate_tool._build_child_agent") as mock_build, patch(
+            "tools.delegate_tool._run_single_child"
+        ) as mock_run:
+            mock_build.side_effect = [MagicMock(), MagicMock()]
+            mock_run.side_effect = lambda task_index, **kwargs: {
+                "task_index": task_index,
+                "status": "completed",
+                "summary": "done",
+                "api_calls": 1,
+                "duration_seconds": 0.1,
+            }
+            delegate_task(
+                tasks=[
+                    {"goal": "routine"},
+                    {
+                        "goal": "strategy",
+                        "model": "gpt-5.6-sol",
+                        "reasoning_effort": "xhigh",
+                    },
+                ],
+                model="gpt-5.6-terra",
+                reasoning_effort="medium",
+                parent_agent=parent,
+            )
+
+        first, second = mock_build.call_args_list
+        self.assertEqual(first.kwargs["model"], "gpt-5.6-terra")
+        self.assertEqual(first.kwargs["requested_reasoning_effort"], "medium")
+        self.assertEqual(second.kwargs["model"], "gpt-5.6-sol")
+        self.assertEqual(second.kwargs["requested_reasoning_effort"], "xhigh")
+        for call in (first, second):
+            self.assertIsNone(call.kwargs["override_provider"])
+            self.assertIsNone(call.kwargs["override_api_key"])
 # =========================================================================
 # Dispatch helper, progress events, concurrency
 # =========================================================================
@@ -1140,6 +1285,29 @@ class TestDispatchDelegateTask(unittest.TestCase):
         self.assertEqual(captured["goal"], "test")
         self.assertNotIn("acp_command", captured["tasks"][0])
         self.assertNotIn("acp_args", captured["tasks"][0])
+
+    def test_model_and_reasoning_route_are_forwarded(self):
+        import run_agent
+
+        captured = {}
+
+        def fake_delegate_task(**kwargs):
+            captured.update(kwargs)
+            return "{}"
+
+        parent = _make_mock_parent(depth=0)
+        with patch("tools.delegate_tool.delegate_task", fake_delegate_task):
+            run_agent.AIAgent._dispatch_delegate_task(
+                parent,
+                {
+                    "goal": "strategy",
+                    "model": "gpt-5.6-sol",
+                    "reasoning_effort": "xhigh",
+                },
+            )
+
+        self.assertEqual(captured["model"], "gpt-5.6-sol")
+        self.assertEqual(captured["reasoning_effort"], "xhigh")
 
 class TestDelegateEventEnum(unittest.TestCase):
     """Tests for DelegateEvent enum and back-compat aliases."""

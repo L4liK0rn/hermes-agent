@@ -1597,6 +1597,14 @@ DEFAULT_CONFIG = {
                                      # (floor 30s) to enforce a hard cap.
         "reasoning_effort": "",  # subagent effort: "ultra", "max", "xhigh", "high",
                                  # "medium", "low", "minimal", "none" (empty = inherit)
+        # Optional model-selected route for individual tasks. The operator
+        # controls the complete model/reasoning matrix; provider, endpoint,
+        # and credentials remain config-authoritative.
+        "model_routing": {
+            "enabled": False,
+            "allowed_models": [],
+            "allowed_reasoning_efforts": [],
+        },
         "max_concurrent_children": 3,  # unified concurrency cap: max parallel children per batch
                                        # AND max concurrent background (background=true)
                                        # delegation units. New async dispatches beyond the cap

@@ -1007,6 +1007,24 @@ def test_nous_runtime_api_key_rejects_opaque_agent_key():
     assert entry.runtime_api_key == ""
 
 
+def test_coo_fanout_codex_access_token_is_not_refreshed_or_exhausted():
+    from agent.credential_pool import CredentialPool, PooledCredential
+
+    entry = PooledCredential(
+        provider="openai-codex",
+        id="coo-fanout",
+        label="COO fan-out access",
+        auth_type="oauth",
+        priority=0,
+        source="manual:coo_fanout_access",
+        access_token=_jwt_with_claims({"exp": int(time.time()) - 60}),
+        refresh_token=None,
+    )
+    pool = CredentialPool("openai-codex", [entry])
+
+    assert pool._entry_needs_refresh(entry) is False
+    assert pool._refresh_entry(entry, force=True) is None
+    assert entry.last_status != "exhausted"
 
 
 
