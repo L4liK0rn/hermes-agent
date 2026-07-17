@@ -1163,7 +1163,8 @@ class TestPerSubagentModelRouting(unittest.TestCase):
     @patch("tools.delegate_tool._load_config")
     def test_dynamic_schema_exposes_only_operator_allowlists(self, mock_cfg):
         mock_cfg.return_value = self.ROUTING_CFG
-        schema = _build_dynamic_schema_overrides()["parameters"]["properties"]
+        dynamic_schema = _build_dynamic_schema_overrides()
+        schema = dynamic_schema["parameters"]["properties"]
 
         self.assertEqual(
             schema["model"]["enum"],
@@ -1179,6 +1180,11 @@ class TestPerSubagentModelRouting(unittest.TestCase):
             task_props["reasoning_effort"]["enum"],
             schema["reasoning_effort"]["enum"],
         )
+        description = dynamic_schema["description"]
+        self.assertIn("Luna is for ultra-simple", description)
+        self.assertIn("Terra is the default for most work", description)
+        self.assertIn("Sol is for work whose core difficulty", description)
+        self.assertIn("choose reasoning_effort independently", description)
 
     @patch("tools.delegate_tool._load_config")
     def test_dynamic_schema_hides_routing_when_disabled(self, mock_cfg):
