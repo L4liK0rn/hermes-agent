@@ -2794,7 +2794,9 @@ def _recover_tasks_from_json_string(
     return parsed, None
 
 
-def _get_model_routing_config(cfg: dict) -> tuple[bool, List[str], List[str]]:
+def _get_model_routing_config(
+    cfg: dict,
+) -> tuple[bool, List[str], Dict[str, List[str]]]:
     """Return the operator-controlled per-task routing policy.
 
     The model may choose only values explicitly allowlisted here. Provider,
@@ -2802,7 +2804,7 @@ def _get_model_routing_config(cfg: dict) -> tuple[bool, List[str], List[str]]:
     """
     raw = cfg.get("model_routing") or {}
     if not isinstance(raw, dict):
-        return False, [], []
+        return False, [], {}
 
     enabled = is_truthy_value(raw.get("enabled"), default=False)
     models = [
@@ -2810,12 +2812,38 @@ def _get_model_routing_config(cfg: dict) -> tuple[bool, List[str], List[str]]:
         for value in (raw.get("allowed_models") or [])
         if isinstance(value, str) and value.strip()
     ]
-    efforts = [
+    fallback_efforts = [
         str(value).strip().lower()
         for value in (raw.get("allowed_reasoning_efforts") or [])
         if isinstance(value, str) and value.strip()
     ]
-    return enabled, list(dict.fromkeys(models)), list(dict.fromkeys(efforts))
+    fallback_efforts = list(dict.fromkeys(fallback_efforts))
+
+    raw_policy = raw.get("allowed_reasoning_efforts_by_model") or {}
+    if not isinstance(raw_policy, dict):
+        raw_policy = {}
+    policy: Dict[str, List[str]] = {}
+    for model in models:
+        values = raw_policy.get(model)
+        if values is None:
+            values = fallback_efforts
+        if not isinstance(values, list):
+            values = []
+        policy[model] = list(dict.fromkeys(
+            str(value).strip().lower()
+            for value in values
+            if isinstance(value, str) and value.strip()
+        ))
+    return enabled, list(dict.fromkeys(models)), policy
+
+
+def _routing_effort_union(policy: Dict[str, List[str]]) -> List[str]:
+    """Return the stable union of every model-specific reasoning allow-list."""
+    return list(dict.fromkeys(
+        effort
+        for efforts in policy.values()
+        for effort in efforts
+    ))
 
 
 def _validate_delegation_route(
@@ -2829,35 +2857,40 @@ def _validate_delegation_route(
     if model is None and reasoning_effort is None:
         return None, None, None
 
-    enabled, allowed_models, allowed_efforts = _get_model_routing_config(cfg)
+    enabled, allowed_models, effort_policy = _get_model_routing_config(cfg)
     if not enabled:
         return None, None, (
             f"Task {task_index}: per-subagent model routing is disabled by the operator."
         )
 
-    normalized_model: Optional[str] = None
-    if model is not None:
-        if not isinstance(model, str) or not model.strip():
-            return None, None, f"Task {task_index}: model must be a non-empty string."
-        normalized_model = model.strip()
-        if normalized_model not in allowed_models:
-            return None, None, (
-                f"Task {task_index}: model '{normalized_model}' is not allowed. "
-                f"Allowed models: {', '.join(allowed_models) or '(none)'}."
-            )
+    if model is None or reasoning_effort is None:
+        return None, None, (
+            f"Task {task_index}: model and reasoning_effort must be provided "
+            "together for an explicit subagent route. Omit both to inherit "
+            "the parent route."
+        )
 
-    normalized_effort: Optional[str] = None
-    if reasoning_effort is not None:
-        if not isinstance(reasoning_effort, str) or not reasoning_effort.strip():
-            return None, None, (
-                f"Task {task_index}: reasoning_effort must be a non-empty string."
-            )
-        normalized_effort = reasoning_effort.strip().lower()
-        if normalized_effort not in allowed_efforts:
-            return None, None, (
-                f"Task {task_index}: reasoning_effort '{normalized_effort}' is not allowed. "
-                f"Allowed levels: {', '.join(allowed_efforts) or '(none)'}."
-            )
+    if not isinstance(model, str) or not model.strip():
+        return None, None, f"Task {task_index}: model must be a non-empty string."
+    normalized_model = model.strip()
+    if normalized_model not in allowed_models:
+        return None, None, (
+            f"Task {task_index}: model '{normalized_model}' is not allowed. "
+            f"Allowed models: {', '.join(allowed_models) or '(none)'}."
+        )
+
+    if not isinstance(reasoning_effort, str) or not reasoning_effort.strip():
+        return None, None, (
+            f"Task {task_index}: reasoning_effort must be a non-empty string."
+        )
+    normalized_effort = reasoning_effort.strip().lower()
+    allowed_efforts = effort_policy.get(normalized_model, [])
+    if normalized_effort not in allowed_efforts:
+        return None, None, (
+            f"Task {task_index}: reasoning_effort '{normalized_effort}' is not "
+            f"allowed for model '{normalized_model}'. Allowed levels for this "
+            f"model: {', '.join(allowed_efforts) or '(none)'}."
+        )
 
     return normalized_model, normalized_effort, None
 
@@ -3788,11 +3821,11 @@ def _build_top_level_description() -> str:
     except Exception:
         orchestrator_on = True
     try:
-        routing_enabled, allowed_models, allowed_efforts = _get_model_routing_config(
+        routing_enabled, allowed_models, effort_policy = _get_model_routing_config(
             _load_config()
         )
     except Exception:
-        routing_enabled, allowed_models, allowed_efforts = False, [], []
+        routing_enabled, allowed_models, effort_policy = False, [], {}
 
     if max_depth >= 2 and orchestrator_on:
         nesting_clause = (
@@ -3816,19 +3849,21 @@ def _build_top_level_description() -> str:
             f"config.yaml to enable nesting."
         )
 
-    if routing_enabled and allowed_models and allowed_efforts:
+    if routing_enabled and allowed_models and all(effort_policy.get(m) for m in allowed_models):
+        policy_text = "; ".join(
+            f"{model}: {', '.join(effort_policy[model])}"
+            for model in allowed_models
+        )
         routing_clause = (
-            "Per-subagent routing IS enabled. You may set model and "
-            "reasoning_effort at the top level or per task. Allowed models: "
-            f"{', '.join(allowed_models)}. Allowed reasoning levels: "
-            f"{', '.join(allowed_efforts)}. Choose the lowest-cost route that "
-            "can reliably complete the task: Luna low/medium for simple, "
-            "repetitive extraction, formatting, and execution; Terra medium "
-            "for routine implementation and analysis; Terra high for complex "
-            "multi-step work needing stronger verification; Sol high/xhigh "
-            "for architecture, strategy, ambiguity, high-stakes review, and "
-            "hard debugging; Sol max only for the hardest quality-first work. "
-            "Do not escalate merely because a task is long."
+            "Per-subagent routing IS enabled. For an explicit route, always set "
+            "model and reasoning_effort together, at the top level or per task; "
+            "omit both to inherit the parent route. The enforced model/reasoning "
+            f"matrix is: {policy_text}. Use Luna xhigh for simple, repetitive "
+            "execution where the lighter model is sufficient; Terra medium for "
+            "routine implementation and analysis, escalating Terra only when "
+            "complexity requires it; Sol may use any level, with high/xhigh for "
+            "architecture, strategy, ambiguity, high-stakes review, and hard "
+            "debugging, and max only for the hardest quality-first work."
         )
     else:
         routing_clause = (
@@ -3965,14 +4000,28 @@ def _build_dynamic_schema_overrides() -> dict:
     overrides_params["properties"]["tasks"]["description"] = _build_tasks_param_description()
     overrides_params["properties"]["role"]["description"] = _build_role_param_description()
 
-    routing_enabled, allowed_models, allowed_efforts = _get_model_routing_config(
+    routing_enabled, allowed_models, effort_policy = _get_model_routing_config(
         _load_config()
     )
     task_props = overrides_params["properties"]["tasks"]["items"]["properties"]
-    if routing_enabled and allowed_models and allowed_efforts:
+    allowed_efforts = _routing_effort_union(effort_policy)
+    if (
+        routing_enabled
+        and allowed_models
+        and allowed_efforts
+        and all(effort_policy.get(model) for model in allowed_models)
+    ):
+        policy_text = "; ".join(
+            f"{model}: {', '.join(effort_policy[model])}"
+            for model in allowed_models
+        )
         for props in (overrides_params["properties"], task_props):
             props["model"]["enum"] = allowed_models
             props["reasoning_effort"]["enum"] = allowed_efforts
+            props["reasoning_effort"]["description"] = (
+                "Reasoning level for the selected model. Must be provided with "
+                f"model and satisfy this enforced matrix: {policy_text}."
+            )
     else:
         for props in (overrides_params["properties"], task_props):
             props.pop("model", None)

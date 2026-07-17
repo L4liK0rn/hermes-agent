@@ -1150,6 +1150,13 @@ class TestPerSubagentModelRouting(unittest.TestCase):
             "allowed_reasoning_efforts": [
                 "none", "low", "medium", "high", "xhigh", "max"
             ],
+            "allowed_reasoning_efforts_by_model": {
+                "gpt-5.6-luna": ["xhigh", "max"],
+                "gpt-5.6-terra": ["medium", "high", "xhigh", "max"],
+                "gpt-5.6-sol": [
+                    "none", "low", "medium", "high", "xhigh", "max"
+                ],
+            },
         },
     }
 
@@ -1196,11 +1203,51 @@ class TestPerSubagentModelRouting(unittest.TestCase):
             delegate_task(
                 goal="test",
                 model="unapproved-model",
+                reasoning_effort="medium",
                 parent_agent=_make_mock_parent(),
             )
         )
         self.assertIn("error", result)
         self.assertIn("not allowed", result["error"])
+
+    @patch("tools.delegate_tool._resolve_delegation_credentials")
+    @patch("tools.delegate_tool._load_config")
+    def test_reasoning_floor_is_enforced_per_model(self, mock_cfg, mock_creds):
+        mock_cfg.return_value = self.ROUTING_CFG
+        mock_creds.return_value = {
+            "model": None, "provider": None, "base_url": None,
+            "api_key": None, "api_mode": None,
+        }
+        for model, effort in (
+            ("gpt-5.6-luna", "high"),
+            ("gpt-5.6-terra", "low"),
+        ):
+            result = json.loads(delegate_task(
+                goal="test",
+                model=model,
+                reasoning_effort=effort,
+                parent_agent=_make_mock_parent(),
+            ))
+            self.assertIn("error", result)
+            self.assertIn("not allowed for model", result["error"])
+
+    @patch("tools.delegate_tool._resolve_delegation_credentials")
+    @patch("tools.delegate_tool._load_config")
+    def test_explicit_route_requires_model_and_reasoning_together(
+        self, mock_cfg, mock_creds
+    ):
+        mock_cfg.return_value = self.ROUTING_CFG
+        mock_creds.return_value = {
+            "model": None, "provider": None, "base_url": None,
+            "api_key": None, "api_mode": None,
+        }
+        result = json.loads(delegate_task(
+            goal="test",
+            model="gpt-5.6-luna",
+            parent_agent=_make_mock_parent(),
+        ))
+        self.assertIn("error", result)
+        self.assertIn("must be provided together", result["error"])
 
     @patch("tools.delegate_tool._resolve_delegation_credentials")
     @patch("tools.delegate_tool._load_config")

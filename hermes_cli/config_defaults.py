@@ -1604,6 +1604,7 @@ DEFAULT_CONFIG = {
             "enabled": False,
             "allowed_models": [],
             "allowed_reasoning_efforts": [],
+            "allowed_reasoning_efforts_by_model": {},
         },
         "max_concurrent_children": 3,  # unified concurrency cap: max parallel children per batch
                                        # AND max concurrent background (background=true)
