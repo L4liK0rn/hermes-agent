@@ -177,9 +177,12 @@ class LSPService:
         # Per-(server_id, workspace_root) state
         self._clients: Dict[Tuple[str, str], LSPClient] = {}
         self._broken: set = set()
-        self._spawning: Dict[Tuple[str, str], asyncio.Future] = {}
+        self._spawning: Dict[Tuple[str, str], asyncio.Task] = {}
+        self._reaping: Dict[Tuple[str, str], asyncio.Task] = {}
+        self._retire_when_idle: set[Tuple[str, str]] = set()
         self._last_used: Dict[Tuple[str, str], float] = {}
         self._in_flight: Dict[Tuple[str, str], int] = {}
+        self._closing = False
         self._state_lock = threading.Lock()
 
         # Delta baseline: file path → snapshot of diagnostics taken
@@ -188,6 +191,7 @@ class LSPService:
         # introduced by the current edit.
         self._delta_baseline: Dict[str, List[Dict[str, Any]]] = {}
         self._idle_reaper_future = None
+        self._idle_reaper_stopped = threading.Event()
 
         if self._enabled:
             self._loop.start()
@@ -298,9 +302,11 @@ class LSPService:
             per_server_root = srv.resolve_root(file_path, ws_root) or ws_root
         except Exception:  # noqa: BLE001
             per_server_root = ws_root
-        if (srv.server_id, per_server_root) in self._broken:
-            return False
-        return True
+        with self._state_lock:
+            return (
+                not self._closing
+                and (srv.server_id, per_server_root) not in self._broken
+            )
 
     def snapshot_baseline(self, file_path: str) -> None:
         """Snapshot current diagnostics for ``file_path`` as the delta baseline.
@@ -449,22 +455,22 @@ class LSPService:
         except Exception:  # noqa: BLE001
             per_server_root = ws_root
         key = (srv.server_id, per_server_root)
-        already_broken = key in self._broken
-        self._broken.add(key)
-
-        # Kill any client we managed to spawn before the timeout.  The
-        # cancelled future never reached the broken-set add inside
-        # ``_get_or_spawn`` so the client may still be hanging in
-        # ``_clients`` with a half-initialized state.
         with self._state_lock:
-            client = self._clients.pop(key, None)
-            self._last_used.pop(key, None)
-            self._in_flight.pop(key, None)
+            already_broken = key in self._broken
+            self._broken.add(key)
+            client = self._clients.get(key)
+            if client is not None and self._in_flight.get(key, 0) > 0:
+                self._retire_when_idle.add(key)
+                client = None
+            elif client is not None:
+                self._clients.pop(key, None)
+                self._last_used.pop(key, None)
+                self._in_flight.pop(key, None)
         if client is not None:
             try:
-                # Fire-and-forget shutdown — give it a second to cleanup,
-                # but don't block.  We're already on a slow path.
-                self._loop.run(client.shutdown(), timeout=1.0)
+                self._loop.run(
+                    self._shutdown_client_tracked(key, client), timeout=3.0
+                )
             except Exception:  # noqa: BLE001
                 pass
 
@@ -475,13 +481,22 @@ class LSPService:
         """Tear down all clients and stop the background loop."""
         if not self._enabled:
             return
-        if self._idle_reaper_future is not None:
-            self._idle_reaper_future.cancel()
-            self._idle_reaper_future = None
+        completed = False
         try:
-            self._loop.run(self._shutdown_async(), timeout=10.0)
+            self._loop.run(self._shutdown_async(), timeout=20.0)
+            completed = True
         except Exception as e:  # noqa: BLE001
             logger.debug("LSP shutdown error: %s", e)
+        if self._idle_reaper_future is not None:
+            self._idle_reaper_future.cancel()
+            self._idle_reaper_stopped.wait(timeout=2.0)
+            try:
+                self._idle_reaper_future.result(timeout=2.0)
+            except Exception:  # noqa: BLE001
+                pass
+            self._idle_reaper_future = None
+        if not completed:
+            return
         self._loop.stop()
         clear_cache()
 
@@ -490,19 +505,26 @@ class LSPService:
         key = (client.server_id, client.workspace_root)
         with self._state_lock:
             self._in_flight[key] = self._in_flight.get(key, 0) + 1
-            self._last_used[key] = time.time()
+            self._last_used[key] = time.monotonic()
         return key
 
     def _end_client_request(self, key: Tuple[str, str]) -> None:
         """Release a busy client and start its idle clock from now."""
+        client = None
         with self._state_lock:
             remaining = self._in_flight.get(key, 0) - 1
             if remaining > 0:
                 self._in_flight[key] = remaining
             else:
                 self._in_flight.pop(key, None)
-            if key in self._clients:
-                self._last_used[key] = time.time()
+            if remaining <= 0 and key in self._retire_when_idle:
+                self._retire_when_idle.discard(key)
+                client = self._clients.pop(key, None)
+                self._last_used.pop(key, None)
+            elif key in self._clients:
+                self._last_used[key] = time.monotonic()
+        if client is not None:
+            self._start_tracked_shutdown(key, client)
 
     # ------------------------------------------------------------------
     # async internals
@@ -592,29 +614,47 @@ class LSPService:
             eventlog.log_disabled(
                 srv.server_id, file_path, "exclude marker hit (server gated off)"
             )
-            return None  # exclude marker hit, server gated off
+            return None
 
         key = (srv.server_id, per_server_root)
-        if key in self._broken:
-            return None
         with self._state_lock:
+            if self._closing or key in self._broken:
+                return None
+            reaping = self._reaping.get(key)
             client = self._clients.get(key)
-            if client is not None and client.is_running:
-                self._last_used[key] = time.time()
+            if reaping is None and client is not None and client.is_running:
+                self._last_used[key] = time.monotonic()
                 eventlog.log_active(srv.server_id, per_server_root)
                 return client
-            spawning = self._spawning.get(key)
-        if spawning is not None:
+            spawning = self._spawning.get(key) if reaping is None else None
+            if reaping is None and spawning is None:
+                spawning = asyncio.create_task(
+                    self._spawn_client(key, srv, per_server_root)
+                )
+                self._spawning[key] = spawning
+        if reaping is not None:
             try:
-                return await spawning
+                await asyncio.shield(reaping)
             except Exception:  # noqa: BLE001
+                pass
+            return await self._get_or_spawn(file_path)
+        assert spawning is not None
+        try:
+            return await asyncio.shield(spawning)
+        except asyncio.CancelledError:
+            if spawning.cancelled():
                 return None
+            raise
+        except Exception:  # noqa: BLE001
+            return None
 
-        # Begin spawn
-        loop = asyncio.get_running_loop()
-        spawn_future: asyncio.Future = loop.create_future()
-        with self._state_lock:
-            self._spawning[key] = spawn_future
+    async def _spawn_client(
+        self,
+        key: Tuple[str, str],
+        srv: Any,
+        per_server_root: str,
+    ) -> Optional[LSPClient]:
+        client: Optional[LSPClient] = None
         try:
             ctx = ServerContext(
                 workspace_root=per_server_root,
@@ -625,13 +665,9 @@ class LSPService:
             )
             spec = srv.build_spawn(per_server_root, ctx)
             if spec is None:
-                # ``build_spawn`` returns None when the binary can't be
-                # located (auto-install disabled, manual-only server,
-                # or install attempt failed).  Surface this once via
-                # the structured logger so the user can act on it.
                 eventlog.log_server_unavailable(srv.server_id, srv.server_id)
-                self._broken.add(key)
-                spawn_future.set_result(None)
+                with self._state_lock:
+                    self._broken.add(key)
                 return None
             client = LSPClient(
                 server_id=srv.server_id,
@@ -640,35 +676,81 @@ class LSPService:
                 env=spec.env,
                 cwd=spec.cwd,
                 initialization_options=spec.initialization_options,
-                seed_diagnostics_on_first_push=spec.seed_diagnostics_on_first_push or srv.seed_first_push,
+                seed_diagnostics_on_first_push=(
+                    spec.seed_diagnostics_on_first_push or srv.seed_first_push
+                ),
             )
-            try:
-                await client.start()
-            except Exception as e:  # noqa: BLE001
-                eventlog.log_spawn_failed(srv.server_id, per_server_root, e)
-                self._broken.add(key)
-                spawn_future.set_result(None)
+            await client.start()
+            with self._state_lock:
+                publish = not self._closing and key not in self._broken
+                if publish:
+                    self._clients[key] = client
+                    self._last_used[key] = time.monotonic()
+            if not publish:
+                await asyncio.shield(client.shutdown())
                 return None
-            with self._state_lock:
-                self._clients[key] = client
-                self._last_used[key] = time.time()
             eventlog.log_active(srv.server_id, per_server_root)
-            spawn_future.set_result(client)
             return client
-        finally:
+        except asyncio.CancelledError:
+            if client is not None:
+                try:
+                    await asyncio.shield(client.shutdown())
+                except Exception:  # noqa: BLE001
+                    pass
+            raise
+        except Exception as exc:  # noqa: BLE001
+            eventlog.log_spawn_failed(srv.server_id, per_server_root, exc)
             with self._state_lock:
-                self._spawning.pop(key, None)
+                self._broken.add(key)
+            if client is not None:
+                try:
+                    await asyncio.shield(client.shutdown())
+                except Exception:  # noqa: BLE001
+                    pass
+            return None
+        finally:
+            current = asyncio.current_task()
+            with self._state_lock:
+                if self._spawning.get(key) is current:
+                    self._spawning.pop(key, None)
+
+    def _start_tracked_shutdown(
+        self, key: Tuple[str, str], client: LSPClient
+    ) -> asyncio.Task:
+        """Start one owned shutdown task for a client and retain it until done."""
+        with self._state_lock:
+            existing = self._reaping.get(key)
+            if existing is not None:
+                return existing
+            task = asyncio.create_task(client.shutdown())
+            self._reaping[key] = task
+
+        def cleanup(done: asyncio.Task) -> None:
+            try:
+                done.exception()
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                pass
+            with self._state_lock:
+                if self._reaping.get(key) is done:
+                    self._reaping.pop(key, None)
+
+        task.add_done_callback(cleanup)
+        return task
+
+    async def _shutdown_client_tracked(
+        self, key: Tuple[str, str], client: LSPClient
+    ) -> None:
+        task = self._start_tracked_shutdown(key, client)
+        await asyncio.shield(task)
 
     async def _reap_idle_async(self) -> int:
-        """Shut down clients whose last successful use exceeds the idle timeout.
-
-        Returns the number of clients selected for shutdown.  Selection and
-        removal happen under the state lock so a client cannot be reaped twice.
-        """
+        """Shut down clients whose last successful use exceeds the idle timeout."""
         if self._idle_timeout <= 0:
             return 0
-        cutoff = time.time() - self._idle_timeout
+        cutoff = time.monotonic() - self._idle_timeout
         with self._state_lock:
+            if self._closing:
+                return 0
             stale_keys = [
                 key
                 for key, last_used in self._last_used.items()
@@ -676,12 +758,13 @@ class LSPService:
                 and key in self._clients
                 and self._in_flight.get(key, 0) == 0
             ]
-            clients = [self._clients.pop(key) for key in stale_keys]
+            clients = [(key, self._clients.pop(key)) for key in stale_keys]
             for key in stale_keys:
                 self._last_used.pop(key, None)
                 self._in_flight.pop(key, None)
+        tasks = [self._start_tracked_shutdown(key, client) for key, client in clients]
         await asyncio.gather(
-            *(client.shutdown() for client in clients),
+            *(asyncio.shield(task) for task in tasks),
             return_exceptions=True,
         )
         if clients:
@@ -694,26 +777,51 @@ class LSPService:
     async def _idle_reaper_loop(self) -> None:
         """Periodically reap idle clients for the lifetime of the service."""
         interval = max(0.01, min(60.0, self._idle_timeout / 2.0))
-        while True:
-            await asyncio.sleep(interval)
-            try:
-                await self._reap_idle_async()
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:  # noqa: BLE001
-                logger.debug("LSP idle reaper failed: %s", exc)
+        try:
+            while True:
+                await asyncio.sleep(interval)
+                try:
+                    await self._reap_idle_async()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("LSP idle reaper failed: %s", exc)
+        finally:
+            self._idle_reaper_stopped.set()
 
     async def _shutdown_async(self) -> None:
         with self._state_lock:
-            clients = list(self._clients.values())
+            self._closing = True
+            spawning = list(self._spawning.values())
+        for task in spawning:
+            task.cancel()
+        if spawning:
+            await asyncio.gather(*spawning, return_exceptions=True)
+
+        while True:
+            with self._state_lock:
+                active = bool(self._in_flight)
+            if not active:
+                break
+            await asyncio.sleep(0.01)
+
+        with self._state_lock:
+            clients = list(self._clients.items())
             self._clients.clear()
-            self._broken.clear()
             self._last_used.clear()
             self._in_flight.clear()
-        await asyncio.gather(
-            *(c.shutdown() for c in clients),
-            return_exceptions=True,
-        )
+            self._retire_when_idle.clear()
+        for key, client in clients:
+            self._start_tracked_shutdown(key, client)
+        with self._state_lock:
+            shutdown_tasks = list(self._reaping.values())
+        if shutdown_tasks:
+            await asyncio.gather(
+                *(asyncio.shield(task) for task in shutdown_tasks),
+                return_exceptions=True,
+            )
+        with self._state_lock:
+            self._broken.clear()
 
     # ------------------------------------------------------------------
     # status / introspection (used by ``hermes lsp status``)
