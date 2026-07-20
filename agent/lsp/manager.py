@@ -182,6 +182,12 @@ class LSPService:
         self._retire_when_idle: set[Tuple[str, str]] = set()
         self._last_used: Dict[Tuple[str, str], float] = {}
         self._in_flight: Dict[Tuple[str, str], int] = {}
+        self._request_tasks: Dict[
+            Tuple[str, str], set[asyncio.Task[Any]]
+        ] = {}
+        # Must stay below the 20s synchronous shutdown timeout so the
+        # coroutine can cancel stuck requests and close clients itself.
+        self._shutdown_request_grace = 15.0
         self._closing = False
         self._state_lock = threading.Lock()
 
@@ -503,15 +509,31 @@ class LSPService:
     def _begin_client_request(self, client: LSPClient) -> Tuple[str, str]:
         """Mark a client as busy and refresh its idle clock."""
         key = (client.server_id, client.workspace_root)
+        try:
+            task = asyncio.current_task()
+        except RuntimeError:
+            task = None
         with self._state_lock:
             self._in_flight[key] = self._in_flight.get(key, 0) + 1
             self._last_used[key] = time.monotonic()
+            if task is not None:
+                self._request_tasks.setdefault(key, set()).add(task)
         return key
 
     def _end_client_request(self, key: Tuple[str, str]) -> None:
         """Release a busy client and start its idle clock from now."""
         client = None
+        try:
+            task = asyncio.current_task()
+        except RuntimeError:
+            task = None
         with self._state_lock:
+            if task is not None:
+                tasks = self._request_tasks.get(key)
+                if tasks is not None:
+                    tasks.discard(task)
+                    if not tasks:
+                        self._request_tasks.pop(key, None)
             remaining = self._in_flight.get(key, 0) - 1
             if remaining > 0:
                 self._in_flight[key] = remaining
@@ -798,18 +820,32 @@ class LSPService:
         if spawning:
             await asyncio.gather(*spawning, return_exceptions=True)
 
+        deadline = time.monotonic() + self._shutdown_request_grace
         while True:
             with self._state_lock:
                 active = bool(self._in_flight)
-            if not active:
+            if not active or time.monotonic() >= deadline:
                 break
             await asyncio.sleep(0.01)
+
+        with self._state_lock:
+            request_tasks = {
+                task
+                for tasks in self._request_tasks.values()
+                for task in tasks
+                if not task.done()
+            }
+        for task in request_tasks:
+            task.cancel()
+        if request_tasks:
+            await asyncio.gather(*request_tasks, return_exceptions=True)
 
         with self._state_lock:
             clients = list(self._clients.items())
             self._clients.clear()
             self._last_used.clear()
             self._in_flight.clear()
+            self._request_tasks.clear()
             self._retire_when_idle.clear()
         for key, client in clients:
             self._start_tracked_shutdown(key, client)

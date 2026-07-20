@@ -405,6 +405,38 @@ def test_shutdown_waits_for_active_request_before_closing_client() -> None:
     assert client.shutdown_calls == 1
 
 
+def test_shutdown_grace_expiry_cancels_request_and_cleans_client() -> None:
+    svc = LSPService(
+        enabled=True,
+        wait_mode="document",
+        wait_timeout=2.0,
+        install_strategy="manual",
+        idle_timeout=0,
+    )
+    key = ("typescript", "/repo")
+    client = _BlockingDiagnosticsClient(*key)
+    svc._get_or_spawn = AsyncMock(return_value=client)
+    svc._shutdown_request_grace = 0.05
+    with svc._state_lock:
+        svc._clients[key] = client
+        svc._last_used[key] = time.monotonic()
+
+    request = svc._loop.submit(svc._snapshot_async("/repo/x.ts"))
+    assert client.wait_started.wait(timeout=1.0)
+    shutdown_future = svc._loop.submit(svc._shutdown_async())
+    try:
+        shutdown_future.result(timeout=0.5)
+        assert client.shutdown_calls == 1
+        assert svc._clients == {}
+        assert svc._in_flight == {}
+        assert request.done()
+    finally:
+        client.wait_release.set()
+        if not shutdown_future.done():
+            shutdown_future.cancel()
+        svc.shutdown()
+
+
 def test_request_counter_tracks_two_concurrent_users() -> None:
     svc = _service()
     key = ("typescript", "/repo")
