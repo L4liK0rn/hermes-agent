@@ -159,6 +159,10 @@ lsp:
   # projects (tsserver, rust-analyzer mid-indexing).
   wait_timeout: 5.0
 
+  # Shut down a language server after this many seconds without a request.
+  # Set to 0 to keep servers alive until Hermes exits.
+  idle_timeout: 600
+
   # How to handle missing server binaries.
   #   auto    — install via npm/pip/go install into <HERMES_HOME>/lsp/bin
   #   manual  — only use binaries already on PATH
@@ -236,6 +240,7 @@ one language-server process per workspace forever. A reaped server is
 respawned automatically on the next relevant file operation. Set
 `idle_timeout: 0` to disable reaping and hold every server's index warm
 for the life of the process.
+An active diagnostic request is never selected for idle shutdown.
 
 ## Disabling
 
