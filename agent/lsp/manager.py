@@ -136,6 +136,11 @@ class _BackgroundLoop:
         self._thread = None
 
 
+def _canonical_path(path: str) -> str:
+    """Return one physical absolute spelling for an agent-facing path."""
+    return os.path.realpath(os.path.abspath(path))
+
+
 class LSPService:
     """The process-wide LSP service.
 
@@ -292,6 +297,7 @@ class LSPService:
         timeout cost — until the service is restarted (``hermes lsp
         restart``) or the process exits.
         """
+        file_path = _canonical_path(file_path)
         if not self._enabled:
             return False
         srv = find_server_for_file(file_path)
@@ -325,6 +331,7 @@ class LSPService:
         (server_id, workspace_root) pair as broken so subsequent edits
         skip it instantly instead of re-paying the timeout cost.
         """
+        file_path = _canonical_path(file_path)
         if not self.enabled_for(file_path):
             return
         try:
@@ -370,6 +377,7 @@ class LSPService:
         can be detected, when no server matches, or when the server
         can't be spawned.  Never raises.
         """
+        file_path = _canonical_path(file_path)
         if not self.enabled_for(file_path):
             return []
 
@@ -450,6 +458,7 @@ class LSPService:
         ``exc`` is whatever exception the outer wrapper caught — used
         only for logging, never re-raised.
         """
+        file_path = _canonical_path(file_path)
         srv = find_server_for_file(file_path)
         if srv is None:
             return
@@ -553,6 +562,7 @@ class LSPService:
     # ------------------------------------------------------------------
 
     async def _snapshot_async(self, file_path: str) -> List[Dict[str, Any]]:
+        file_path = _canonical_path(file_path)
         client = await self._get_or_spawn(file_path)
         if client is None:
             return []
@@ -584,6 +594,7 @@ class LSPService:
         content, it's clean", ``None`` means "no verdict" — the caller
         must not substitute stale data for either.
         """
+        file_path = _canonical_path(file_path)
         client = await self._get_or_spawn(file_path)
         if client is None:
             return None
@@ -610,6 +621,7 @@ class LSPService:
             self._end_client_request(key)
 
     async def _current_diags_async(self, file_path: str) -> List[Dict[str, Any]]:
+        file_path = _canonical_path(file_path)
         ws, gated = resolve_workspace_for_file(file_path)
         srv = find_server_for_file(file_path)
         if not (ws and gated and srv):
@@ -621,6 +633,7 @@ class LSPService:
         return list(client.diagnostics_for(file_path, fresh_only=True))
 
     async def _get_or_spawn(self, file_path: str) -> Optional[LSPClient]:
+        file_path = _canonical_path(file_path)
         srv = find_server_for_file(file_path)
         if srv is None:
             return None

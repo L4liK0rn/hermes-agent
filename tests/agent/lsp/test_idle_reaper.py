@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 import threading
 import time
+import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Optional
 from unittest.mock import AsyncMock
@@ -116,6 +119,66 @@ def _run_async(coro):
     finally:
         loop.run_until_complete(loop.shutdown_asyncgens())
         loop.close()
+
+
+@unittest.skipIf(sys.platform == "win32", "symlink requires privileges")
+def test_alias_paths_share_one_canonical_client(tmp_path, monkeypatch) -> None:
+    physical_root = tmp_path / "workspace" / "repo"
+    physical_root.mkdir(parents=True)
+    physical_file = physical_root / "app.ts"
+    physical_file.write_text("const value = 1;\n")
+    alias_parent = tmp_path / "mission-local"
+    alias_parent.symlink_to(tmp_path / "workspace", target_is_directory=True)
+    alias_file = alias_parent / "repo" / "app.ts"
+
+    instances: list[_FakeClient] = []
+    opened_paths: list[str] = []
+
+    class _RecordingClient(_FakeClient):
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(kwargs["server_id"], kwargs["workspace_root"])
+            instances.append(self)
+
+        async def start(self) -> None:
+            return None
+
+        async def open_file(
+            self, path: str, *, language_id: str = "plaintext"
+        ) -> int:
+            opened_paths.append(path)
+            return 1
+
+    server = SimpleNamespace(
+        server_id="typescript",
+        seed_first_push=False,
+        resolve_root=lambda file_path, workspace_root: workspace_root,
+        build_spawn=lambda workspace_root, context: SimpleNamespace(
+            workspace_root=workspace_root,
+            command=["fake-language-server"],
+            env=None,
+            cwd=workspace_root,
+            initialization_options=None,
+            seed_diagnostics_on_first_push=False,
+        ),
+    )
+    monkeypatch.setattr(manager_module, "find_server_for_file", lambda _: server)
+    monkeypatch.setattr(
+        manager_module,
+        "resolve_workspace_for_file",
+        lambda file_path: (str(Path(file_path).parent), True),
+    )
+    monkeypatch.setattr(manager_module, "LSPClient", _RecordingClient)
+    svc = _service()
+
+    async def open_both() -> None:
+        await svc._open_and_wait_async(str(alias_file))
+        await svc._open_and_wait_async(str(physical_file))
+
+    _run_async(open_both())
+
+    assert len(instances) == 1
+    assert list(svc._clients) == [("typescript", str(physical_root))]
+    assert opened_paths == [str(physical_file), str(physical_file)]
 
 
 def test_create_from_config_reads_idle_timeout(monkeypatch) -> None:
