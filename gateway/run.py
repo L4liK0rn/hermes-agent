@@ -69,6 +69,10 @@ from hermes_cli.fallback_config import get_fallback_chain
 # from _enforce_agent_cache_cap() and _session_expiry_watcher() below.
 _AGENT_CACHE_MAX_SIZE = 128
 _AGENT_CACHE_IDLE_TTL_SECS = 3600.0  # evict agents idle for >1h
+_IDLE_COMPACTION_AFTER_SECS = 35.0 * 60.0
+_IDLE_COMPACTION_MAX_AGE_SECS = 50.0 * 60.0
+_IDLE_COMPACTION_MIN_PROMPT_TOKENS = 32_000
+_IDLE_COMPACTION_CONTEXT_RATIO = 0.12
 _PLATFORM_CONNECT_TIMEOUT_SECS_DEFAULT = 30.0
 # Telegram cold polling now proves one real getUpdates round trip before connect
 # returns. Leave enough outer budget for initialize/deleteWebhook/start_polling
@@ -11558,6 +11562,16 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 # long / "never" reset windows, whose cached AIAgents would
                 # otherwise pin memory for the gateway's entire lifetime.
                 try:
+                    _idle_compacted = await self._compact_idle_cached_agents()
+                    if _idle_compacted:
+                        logger.info(
+                            "Idle cache-aware compaction: compacted %d session(s)",
+                            _idle_compacted,
+                        )
+                except Exception as _e:
+                    logger.debug("Idle cache-aware compaction failed: %s", _e)
+
+                try:
                     _idle_evicted = self._sweep_idle_cached_agents()
                     if _idle_evicted:
                         logger.info(
@@ -22509,6 +22523,156 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     daemon=True,
                     name=f"agent-cache-evict-{key[:24]}",
                 ).start()
+
+    async def _compact_idle_cached_agents(self) -> int:
+        """Compact warm, heavy Codex sessions after 35 minutes of inactivity.
+
+        Only cached agents are eligible: their frozen system prompt and tool
+        schemas are the exact prefix used by the preceding turns.  This keeps
+        the compaction request cache-warm, while the 50-minute upper bound
+        avoids paying a cold full-history request after the useful window.
+        """
+        cache = getattr(self, "_agent_cache", None)
+        cache_lock = getattr(self, "_agent_cache_lock", None)
+        store = getattr(self, "session_store", None)
+        if cache is None or cache_lock is None or store is None:
+            return 0
+
+        now = time.time()
+        running_ids = {
+            id(a)
+            for a in getattr(self, "_running_agents", {}).values()
+            if a is not None and a is not _AGENT_PENDING_SENTINEL
+        }
+        with cache_lock:
+            cached_snapshot = list(cache.items())
+
+        try:
+            store._ensure_loaded()
+        except Exception:
+            return 0
+
+        compacted_count = 0
+        for session_key, cached in cached_snapshot:
+            agent = cached[0] if isinstance(cached, tuple) and cached else None
+            if agent is None or agent is _AGENT_PENDING_SENTINEL:
+                continue
+            if id(agent) in running_ids or getattr(agent, "_idle_compaction_in_progress", False):
+                continue
+            if (
+                getattr(agent, "provider", None) != "openai-codex"
+                or getattr(agent, "api_mode", None) != "codex_responses"
+            ):
+                continue
+
+            entry = store._entries.get(session_key)
+            if entry is None or entry.expiry_finalized:
+                continue
+            try:
+                idle_seconds = now - entry.updated_at.timestamp()
+            except Exception:
+                continue
+            if not (
+                _IDLE_COMPACTION_AFTER_SECS
+                <= idle_seconds
+                <= _IDLE_COMPACTION_MAX_AGE_SECS
+            ):
+                continue
+
+            compressor = getattr(agent, "context_compressor", None)
+            context_length = int(getattr(compressor, "context_length", 0) or 0)
+            min_tokens = max(
+                _IDLE_COMPACTION_MIN_PROMPT_TOKENS,
+                int(context_length * _IDLE_COMPACTION_CONTEXT_RATIO),
+            )
+            prompt_tokens = int(entry.last_prompt_tokens or 0)
+            if prompt_tokens < min_tokens:
+                continue
+            if getattr(agent, "session_id", None) != entry.session_id:
+                continue
+
+            history = store.load_transcript(entry.session_id)
+            messages = [
+                m for m in history
+                if m.get("role") in {"user", "assistant", "tool"}
+            ]
+            if len(messages) < 4 or not compressor.has_content_to_compress(messages):
+                continue
+
+            agent._idle_compaction_in_progress = True
+            saved_callbacks = (
+                getattr(agent, "status_callback", None),
+                getattr(agent, "notice_callback", None),
+                getattr(agent, "notice_clear_callback", None),
+            )
+            agent.status_callback = None
+            agent.notice_callback = None
+            agent.notice_clear_callback = None
+            old_session_id = entry.session_id
+            try:
+                loop = asyncio.get_running_loop()
+                compressed, _ = await loop.run_in_executor(
+                    None,
+                    lambda: agent._compress_context(
+                        messages,
+                        "",
+                        approx_tokens=prompt_tokens,
+                        task_id=session_key,
+                        force=False,
+                    ),
+                )
+                new_session_id = agent.session_id
+                rotated = new_session_id != old_session_id
+                in_place = bool(getattr(agent, "_last_compaction_in_place", False))
+                if not rotated and not in_place:
+                    continue
+                if not store.rewrite_transcript(new_session_id, compressed):
+                    raise RuntimeError(
+                        f"failed to persist idle compaction for {new_session_id}"
+                    )
+
+                with store._lock:
+                    current = store._entries.get(session_key)
+                    if current is None or current.session_id != old_session_id:
+                        raise RuntimeError("session changed during idle compaction")
+                    if rotated:
+                        current.session_id = new_session_id
+                    current.last_prompt_tokens = 0
+                    # Preserve updated_at: maintenance is not user activity.
+                    store._save()
+                if rotated:
+                    await asyncio.to_thread(
+                        self._sync_telegram_topic_binding,
+                        entry.origin,
+                        entry,
+                        reason="idle-compaction",
+                    )
+                logger.info(
+                    "Idle cache-aware compaction done: key=%s session=%s->%s "
+                    "prompt_tokens=%d idle=%.0fs",
+                    session_key,
+                    old_session_id,
+                    new_session_id,
+                    prompt_tokens,
+                    idle_seconds,
+                )
+                compacted_count += 1
+                self._evict_cached_agent(session_key)
+            except Exception:
+                logger.warning(
+                    "Idle cache-aware compaction failed for %s",
+                    session_key,
+                    exc_info=True,
+                )
+            finally:
+                (
+                    agent.status_callback,
+                    agent.notice_callback,
+                    agent.notice_clear_callback,
+                ) = saved_callbacks
+                agent._idle_compaction_in_progress = False
+
+        return compacted_count
 
     def _sweep_idle_cached_agents(self) -> int:
         """Evict cached agents whose AIAgent has been idle > _AGENT_CACHE_IDLE_TTL_SECS.
