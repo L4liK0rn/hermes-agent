@@ -55,6 +55,7 @@ def _runner_and_agent(*, idle_minutes=40, prompt_tokens=80_000):
 
     def compress(messages, *args, **kwargs):
         assert agent.status_callback is None
+        assert kwargs["force"] is True
         agent.session_id = "new-session"
         return ([{"role": "user", "content": "compacted"}], "system")
 

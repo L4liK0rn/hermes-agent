@@ -22618,7 +22618,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                         "",
                         approx_tokens=prompt_tokens,
                         task_id=session_key,
-                        force=False,
+                        force=True,
                     ),
                 )
                 new_session_id = agent.session_id
