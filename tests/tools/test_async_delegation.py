@@ -718,6 +718,60 @@ def test_gateway_formatter_renders_async_block():
     assert "ASYNC DELEGATION COMPLETE" in txt
     assert "Found the bug in test_foo" in txt
     assert "Investigate flaky test" in txt
+    assert "Do not launch another background delegation" in txt
+    assert "NO_REPLY" in txt
+
+
+def test_internal_completion_forces_nested_background_delegation_inline(monkeypatch):
+    """A completion turn may delegate follow-up work, but it must not detach
+    that work and create another completion/reply cycle."""
+    import json
+    from unittest.mock import MagicMock
+    import tools.delegate_tool as dt
+    from gateway.session_context import set_internal_event
+
+    parent = MagicMock()
+    parent._delegate_depth = 0
+    parent.session_id = "sess"
+    parent._interrupt_requested = False
+    parent._active_children = []
+    parent._active_children_lock = None
+
+    fake_child = MagicMock()
+    fake_child._delegate_role = "leaf"
+    fake_child._subagent_id = "s1"
+    creds = {
+        "model": "m", "provider": None, "base_url": None, "api_key": None,
+        "api_mode": None, "command": None, "args": None,
+    }
+    monkeypatch.setattr(dt, "_build_child_agent", lambda **kw: fake_child)
+    monkeypatch.setattr(
+        dt,
+        "_run_single_child",
+        lambda task_index, goal, child=None, parent_agent=None, **kw: {
+            "task_index": task_index,
+            "status": "completed",
+            "summary": f"done: {goal}",
+            "api_calls": 1,
+            "duration_seconds": 0.1,
+            "model": "m",
+            "exit_reason": "completed",
+        },
+    )
+    monkeypatch.setattr(dt, "_resolve_delegation_credentials", lambda *a, **k: creds)
+
+    set_internal_event(True)
+    try:
+        parsed = json.loads(dt.delegate_task(
+            goal="final review", background=True, parent_agent=parent,
+        ))
+    finally:
+        set_internal_event(False)
+
+    assert "delegation_id" not in parsed
+    assert parsed["results"][0]["summary"] == "done: final review"
+    assert ad.active_count() == 0
+    assert _drain_one() is None
 
 
 def test_gateway_cli_origin_event_left_unrouted():
@@ -728,4 +782,3 @@ def test_gateway_cli_origin_event_left_unrouted():
     evt = _make_async_evt(session_key="")
     runner._enrich_async_delegation_routing(evt)
     assert "platform" not in evt
-

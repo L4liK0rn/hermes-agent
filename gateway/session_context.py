@@ -114,6 +114,12 @@ _SESSION_PROFILE: ContextVar = ContextVar("HERMES_SESSION_PROFILE", default=_UNS
 # propagates that into this contextvar at session-bind time.
 _SESSION_ASYNC_DELIVERY: ContextVar = ContextVar("HERMES_SESSION_ASYNC_DELIVERY", default=_UNSET)
 
+# True while the gateway is processing a synthetic completion event rather
+# than a user-authored message.  Tools use this to avoid recursively spawning
+# detached work from a detached-work completion, which otherwise creates a
+# visible reply chain (completion -> new background delegation -> completion).
+_SESSION_INTERNAL_EVENT: ContextVar = ContextVar("HERMES_SESSION_INTERNAL_EVENT", default=_UNSET)
+
 # Cron auto-delivery vars — set per-job in run_job() so concurrent jobs
 # don't clobber each other's delivery targets.
 _CRON_AUTO_DELIVER_PLATFORM: ContextVar = ContextVar("HERMES_CRON_AUTO_DELIVER_PLATFORM", default=_UNSET)
@@ -249,6 +255,7 @@ def clear_session_vars(tokens: list) -> None:
     # behavior (CLI / unaware paths), not be mistaken for an opted-out
     # stateless adapter.
     _SESSION_ASYNC_DELIVERY.set(_UNSET)
+    _SESSION_INTERNAL_EVENT.set(_UNSET)
     try:
         from agent.runtime_cwd import clear_session_cwd
 
@@ -297,6 +304,7 @@ def reset_session_vars() -> None:
     # same inheritance-leak reason as the mapped vars above — see clear_session_vars,
     # which resets this var on the handler-exit path for the symmetric concern.
     _SESSION_ASYNC_DELIVERY.set(_UNSET)
+    _SESSION_INTERNAL_EVENT.set(_UNSET)
     try:
         from agent.runtime_cwd import clear_session_cwd
 
@@ -437,3 +445,14 @@ def async_delivery_supported() -> bool:
     if value is _UNSET:
         return True
     return bool(value)
+
+
+def set_internal_event(active: bool) -> None:
+    """Mark the current task as handling a synthetic gateway event."""
+    _SESSION_INTERNAL_EVENT.set(bool(active))
+
+
+def internal_event_active() -> bool:
+    """Return whether this turn was triggered by an internal completion."""
+    value = _SESSION_INTERNAL_EVENT.get()
+    return False if value is _UNSET else bool(value)

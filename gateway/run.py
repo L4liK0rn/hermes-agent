@@ -15654,6 +15654,11 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         
         # Set session context variables for tools (task-local, concurrency-safe)
         _session_env_tokens = self._set_session_env(context)
+        try:
+            from gateway.session_context import set_internal_event
+            set_internal_event(is_internal)
+        except Exception:
+            logger.debug("set_internal_event failed", exc_info=True)
         
         # Read privacy.redact_pii from config (re-read per message)
         _redact_pii = False

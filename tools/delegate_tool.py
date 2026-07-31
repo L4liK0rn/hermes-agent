@@ -3300,6 +3300,23 @@ def delegate_task(
             combined["live_transcripts"] = list(live_paths)
         return combined
 
+    # A synthetic async-completion turn must not detach another delegation.
+    # Doing so creates an unbounded user-visible continuation chain: each
+    # completion wakes the agent, which launches another background review,
+    # replies, and wakes again.  Preserve the work by running it synchronously
+    # inside the current continuation instead.
+    if background:
+        try:
+            from gateway.session_context import internal_event_active
+            if internal_event_active():
+                logger.info(
+                    "delegate_task: background dispatch requested from an "
+                    "internal completion turn; running synchronously instead."
+                )
+                background = False
+        except Exception:
+            pass
+
     # ----- Background dispatch: run the WHOLE batch as one async unit -----
     # When background is true, the entire fan-out runs on the daemon executor
     # via a single async delegation. _execute_and_aggregate() joins on every
@@ -3462,6 +3479,11 @@ def delegate_task(
             return tuple(parts), in_tool
 
         _goals = [t["goal"] for t in task_list]
+        _child_model_names = {
+            candidate
+            for candidate in (getattr(c, "model", None) for c in _child_agents)
+            if isinstance(candidate, str) and candidate
+        }
         dispatch = dispatch_async_delegation_batch(
             goals=_goals,
             context=context,
@@ -3470,9 +3492,9 @@ def delegate_task(
             toolsets=None,
             role=top_role,
             model=(
-                next(iter({getattr(c, "model", None) for c in _child_agents}), None)
-                if len({getattr(c, "model", None) for c in _child_agents}) == 1
-                else "mixed"
+                next(iter(_child_model_names))
+                if len(_child_model_names) == 1
+                else ("mixed" if _child_model_names else None)
             ),
             session_key=_session_key,
             origin_ui_session_id=_origin_ui_session_id,
