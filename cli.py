@@ -38,14 +38,37 @@ import tempfile
 import time
 import uuid
 import textwrap
+import io
 from collections import deque
 from urllib.parse import unquote, urlparse
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
 from datetime import datetime
 from typing import List, Dict, Any, Optional
 
 logger = logging.getLogger(__name__)
+
+# ``hermes chat -Q`` is an automation boundary: callers redirect stdout and
+# expect exactly one payload, the final assistant response.  Tool renderers
+# can still call ``print``/``_cprint`` directly even when callbacks and tool
+# progress are disabled, so quiet runs must suppress stdout while the agent
+# loop is active and print the final response once after it returns.
+_QUIET_STDOUT_SUPPRESSED = False
+
+
+@contextmanager
+def _suppress_quiet_run_stdout():
+    """Keep non-final agent/tool rendering out of quiet-mode stdout."""
+    global _QUIET_STDOUT_SUPPRESSED
+    previous = _QUIET_STDOUT_SUPPRESSED
+    _QUIET_STDOUT_SUPPRESSED = True
+    try:
+        # ``redirect_stdout`` catches ordinary ``print`` calls; the module
+        # flag also covers prompt_toolkit/Rich paths routed via _cprint.
+        with redirect_stdout(io.StringIO()):
+            yield
+    finally:
+        _QUIET_STDOUT_SUPPRESSED = previous
 
 # Suppress startup messages for clean CLI experience
 os.environ["HERMES_QUIET"] = "1"  # Our own modules
@@ -3072,6 +3095,9 @@ def _cprint(text: str):
     ``loop.call_soon_threadsafe``, which pauses the input area, prints
     the line above it, and redraws the prompt cleanly.
     """
+    if _QUIET_STDOUT_SUPPRESSED:
+        return
+
     _record_output_history(text)
 
     try:
@@ -17863,10 +17889,11 @@ def main(
                         cli.agent.stream_delta_callback = None
                         cli.agent.tool_gen_callback = None
                         try:
-                            result = cli.agent.run_conversation(
-                                user_message=effective_query,
-                                conversation_history=cli.conversation_history,
-                            )
+                            with _suppress_quiet_run_stdout():
+                                result = cli.agent.run_conversation(
+                                    user_message=effective_query,
+                                    conversation_history=cli.conversation_history,
+                                )
                         except KeyboardInterrupt:
                             _emit_interrupted_session_end(cli, reason="keyboard_interrupt")
                             print(f"\nsession_id: {cli.session_id}", file=sys.stderr)
