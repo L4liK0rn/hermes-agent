@@ -2240,6 +2240,11 @@ class ContextCompressor(ContextEngine):
         self._last_compression_telemetry: Optional[Dict[str, Any]] = None
         self._active_compression_telemetry: Optional[Dict[str, Any]] = None
         self._compression_telemetry_seed: Optional[Dict[str, Any]] = None
+        # Bound only for an atomic Codex Responses compaction. It reuses the
+        # normal conversation prefix; every other runtime keeps the standard
+        # auxiliary summarizer path.
+        self._cache_aware_summary_callback = None
+        self._last_cache_aware_summary_error: Optional[str] = None
 
     def update_from_response(self, usage: Dict[str, Any]):
         """Update tracked token usage from API response."""
@@ -3576,6 +3581,41 @@ Use this exact structure:
 
 FOCUS TOPIC: "{focus_topic}"
 This compaction should PRIORITISE preserving all information related to the focus topic above. For content related to "{focus_topic}", include full detail — exact values, file paths, command outputs, error messages, and decisions. For content NOT related to the focus topic, summarise more aggressively (brief one-liners or omit if truly irrelevant). The focus topic sections should receive roughly 60-70% of the summary token budget. Even for the focus topic, NEVER preserve API keys, tokens, passwords, or credentials — use [REDACTED]."""
+
+        # The Codex cache-aware path sends the complete conversation before
+        # this instruction, so do not serialize the same middle window twice.
+        # Any failure falls through to the existing auxiliary summarizer.
+        cache_aware_callback = getattr(self, "_cache_aware_summary_callback", None)
+        if callable(cache_aware_callback):
+            cache_prompt = prompt.replace(
+                content_to_summarize,
+                "[The complete conversation to summarize appears immediately before this instruction.]",
+                1,
+            )
+            try:
+                content = cache_aware_callback(
+                    cache_prompt,
+                    max_tokens=int(summary_budget * 1.3),
+                )
+                if not isinstance(content, str) or not content.strip():
+                    raise RuntimeError("cache-aware compaction returned empty content")
+                summary = redact_sensitive_text(content.strip())
+                self._previous_summary = summary
+                self._clear_compression_failure_cooldown()
+                self._summary_model_fallen_back = False
+                self._last_summary_error = None
+                self._last_cache_aware_summary_error = None
+                self._last_summary_auth_failure = False
+                self._last_summary_network_failure = False
+                return self._with_summary_prefix(summary)
+            except Exception as cache_exc:
+                cache_error = str(cache_exc).strip() or cache_exc.__class__.__name__
+                self._last_cache_aware_summary_error = cache_error[:220]
+                logger.warning(
+                    "Cache-aware Codex compaction failed; retrying through the "
+                    "standard auxiliary path: %s",
+                    cache_exc,
+                )
 
         try:
             call_kwargs = {

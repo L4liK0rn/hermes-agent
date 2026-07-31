@@ -1257,6 +1257,68 @@ def finalize_context_engine_compression_notification(
     return bool(pending())
 
 
+def _run_cache_aware_codex_summary(
+    agent: Any,
+    messages: list,
+    system_message: Optional[str],
+    summary_prompt: str,
+    *,
+    max_tokens: int,
+) -> str:
+    """Generate an internal summary through the normal Codex prompt prefix."""
+    active_system_prompt = (
+        getattr(agent, "_cached_system_prompt", None)
+        or agent._build_system_prompt(system_message)
+    )
+    effective_system = active_system_prompt or ""
+    ephemeral_system = getattr(agent, "ephemeral_system_prompt", None)
+    if ephemeral_system:
+        effective_system = (effective_system + "\n\n" + ephemeral_system).strip()
+
+    api_messages = [message.copy() for message in messages]
+    api_messages.append({"role": "user", "content": summary_prompt})
+    if effective_system:
+        api_messages.insert(0, {"role": "system", "content": effective_system})
+
+    api_kwargs = agent._build_api_kwargs(api_messages)
+    api_kwargs["tool_choice"] = "none"
+    # chatgpt.com/backend-api/codex rejects this public Responses parameter.
+    api_kwargs.pop("max_output_tokens", None)
+    api_kwargs = agent._get_transport().preflight_kwargs(
+        api_kwargs,
+        allow_stream=False,
+    )
+
+    saved_stream_callback = getattr(agent, "stream_delta_callback", None)
+    saved_reasoning_callback = getattr(agent, "reasoning_callback", None)
+    saved_first_delta = getattr(agent, "_codex_on_first_delta", None)
+    agent.stream_delta_callback = None
+    agent.reasoning_callback = None
+    agent._codex_on_first_delta = None
+    try:
+        response = agent._run_codex_stream(api_kwargs)
+    finally:
+        agent.stream_delta_callback = saved_stream_callback
+        agent.reasoning_callback = saved_reasoning_callback
+        agent._codex_on_first_delta = saved_first_delta
+
+    normalized = agent._get_transport().normalize_response(response)
+    content = normalized.content
+    if not isinstance(content, str):
+        content = str(content) if content else ""
+    if not content.strip():
+        raise RuntimeError("cache-aware Codex compaction returned empty content")
+
+    usage = getattr(response, "usage", None)
+    agent._last_cache_aware_compaction_usage = usage
+    logger.info(
+        "cache-aware Codex compaction completed: session=%s usage=%s",
+        getattr(agent, "session_id", None) or "none",
+        usage,
+    )
+    return content
+
+
 def compress_context(
     agent: Any,
     messages: list,
@@ -1691,6 +1753,7 @@ def compress_context(
             return messages, existing_prompt
 
     _activity_heartbeat: Optional[_CompressionActivityHeartbeat] = None
+    _cache_callback_bound = False
     try:
         if _lock_holder is not None:
             _lock_refresher = _CompressionLockLeaseRefresher(
@@ -1755,6 +1818,29 @@ def compress_context(
                     memory_context = sanitize_memory_context(_maybe_ctx)
             except Exception:
                 pass
+
+        # Bind the callback only around this atomic compression. This layer
+        # owns the exact system prompt, tools, credentials, and session key.
+        if (
+            getattr(agent, "api_mode", None) == "codex_responses"
+            and getattr(agent, "provider", None) == "openai-codex"
+            and hasattr(agent.context_compressor, "_cache_aware_summary_callback")
+        ):
+            source_messages = [message.copy() for message in messages]
+
+            def _cache_aware_summary(prompt: str, *, max_tokens: int) -> str:
+                return _run_cache_aware_codex_summary(
+                    agent,
+                    source_messages,
+                    system_message,
+                    prompt,
+                    max_tokens=max_tokens,
+                )
+
+            agent.context_compressor._cache_aware_summary_callback = (
+                _cache_aware_summary
+            )
+            _cache_callback_bound = True
 
         compress_fn = agent.context_compressor.compress
         compress_kwargs = _supported_compression_kwargs(
@@ -1823,6 +1909,8 @@ def compress_context(
         )
         raise
     finally:
+        if _cache_callback_bound:
+            agent.context_compressor._cache_aware_summary_callback = None
         if _activity_heartbeat is not None:
             _activity_heartbeat.stop("context compression completed")
 
