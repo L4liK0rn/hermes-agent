@@ -17210,6 +17210,10 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 session_entry.session_key,
                 last_prompt_tokens=agent_result.get("last_prompt_tokens", 0),
             )
+            # Save the exact static-prefix identity while the live agent still
+            # exists.  The idle watcher can then safely rebuild it after a
+            # gateway restart without making a cache-cold compaction request.
+            self._persist_idle_compaction_state(session_entry.session_key)
 
             # Re-baseline the cached agent's message_count snapshot now that
             # ALL of this turn's transcript writes are done — the agent's
@@ -22524,13 +22528,149 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     name=f"agent-cache-evict-{key[:24]}",
                 ).start()
 
+    @staticmethod
+    def _idle_compaction_prefix_key(agent) -> Optional[str]:
+        """Return the Codex content-addressed key for the agent's frozen prefix."""
+        active_system = getattr(agent, "_cached_system_prompt", None)
+        if not active_system:
+            return None
+        effective_system = active_system
+        ephemeral = getattr(agent, "ephemeral_system_prompt", None)
+        if ephemeral:
+            effective_system = (effective_system + "\n\n" + ephemeral).strip()
+        messages = [
+            {"role": "system", "content": effective_system},
+            {"role": "user", "content": "prefix-fingerprint"},
+        ]
+        try:
+            kwargs = agent._build_api_kwargs(messages)
+            kwargs = agent._get_transport().preflight_kwargs(
+                kwargs, allow_stream=False,
+            )
+        except Exception:
+            return None
+        key = kwargs.get("prompt_cache_key")
+        if not key and isinstance(kwargs.get("extra_body"), dict):
+            key = kwargs["extra_body"].get("prompt_cache_key")
+        return str(key) if key else None
+
+    def _persist_idle_compaction_state(self, session_key: str) -> None:
+        """Snapshot restart-safe warm-prefix metadata from a live cached agent."""
+        cache = getattr(self, "_agent_cache", None)
+        lock = getattr(self, "_agent_cache_lock", None)
+        store = getattr(self, "session_store", None)
+        if cache is None or lock is None or store is None:
+            return
+        with lock:
+            cached = cache.get(session_key)
+            agent = cached[0] if isinstance(cached, tuple) and cached else None
+        if (
+            agent is None
+            or agent is _AGENT_PENDING_SENTINEL
+            or getattr(agent, "provider", None) != "openai-codex"
+            or getattr(agent, "api_mode", None) != "codex_responses"
+        ):
+            return
+        prefix_key = self._idle_compaction_prefix_key(agent)
+        if not prefix_key:
+            return
+        store.set_idle_compaction_state(
+            session_key,
+            ephemeral_prompt=getattr(agent, "ephemeral_system_prompt", None),
+            prefix_key=prefix_key,
+        )
+
+    def _rehydrate_idle_compaction_agent(self, session_key: str, entry):
+        """Rebuild an exact Codex prefix after a gateway process restart."""
+        source = getattr(entry, "origin", None)
+        entry_metadata = getattr(entry, "metadata", {}) or {}
+        expected_key = entry_metadata.get("idle_compaction_prefix_key")
+        if source is None or not expected_key:
+            return None
+
+        db = getattr(self, "_session_db", None)
+        db = getattr(db, "_db", db)
+        if db is None:
+            return None
+        try:
+            row = db.get_session(entry.session_id)
+        except Exception:
+            return None
+        stored_system_prompt = (row or {}).get("system_prompt")
+        if not stored_system_prompt:
+            return None
+
+        from run_agent import AIAgent
+        from hermes_cli.tools_config import _get_platform_tools
+
+        user_config = _load_gateway_config()
+        platform_key = _platform_config_key(source.platform)
+        enabled_toolsets = sorted(_get_platform_tools(user_config, platform_key))
+        disabled_toolsets = (user_config.get("agent") or {}).get(
+            "disabled_toolsets"
+        ) or None
+        model, runtime_kwargs = self._resolve_session_agent_runtime(
+            source=source,
+            session_key=session_key,
+            user_config=user_config,
+        )
+        turn_route = self._resolve_turn_agent_config("", model, runtime_kwargs)
+        reasoning_config = self._resolve_session_reasoning_config(
+            source=source,
+            session_key=session_key,
+        )
+        pr = self._provider_routing
+        agent = AIAgent(
+            model=turn_route["model"],
+            **turn_route["runtime"],
+            max_iterations=_current_max_iterations(),
+            quiet_mode=True,
+            verbose_logging=False,
+            enabled_toolsets=enabled_toolsets,
+            disabled_toolsets=disabled_toolsets,
+            ephemeral_system_prompt=entry_metadata.get(
+                "idle_compaction_ephemeral_prompt"
+            ),
+            prefill_messages=self._prefill_messages or None,
+            reasoning_config=reasoning_config,
+            service_tier=self._load_service_tier(),
+            request_overrides=turn_route.get("request_overrides"),
+            providers_allowed=pr.get("only"),
+            providers_ignored=pr.get("ignore"),
+            providers_order=pr.get("order"),
+            provider_sort=pr.get("sort"),
+            provider_require_parameters=pr.get("require_parameters", False),
+            provider_data_collection=pr.get("data_collection"),
+            session_id=entry.session_id,
+            platform=platform_key,
+            user_id=source.user_id,
+            user_id_alt=source.user_id_alt,
+            user_name=source.user_name,
+            chat_id=source.chat_id,
+            chat_name=source.chat_name,
+            chat_type=source.chat_type,
+            thread_id=source.thread_id,
+            gateway_session_key=session_key,
+            session_db=db,
+            fallback_model=self._fallback_model,
+        )
+        agent._cached_system_prompt = stored_system_prompt
+        if self._idle_compaction_prefix_key(agent) != expected_key:
+            self._release_evicted_agent_soft(agent)
+            logger.info(
+                "Idle compaction skipped after restart for %s: prompt prefix changed",
+                session_key,
+            )
+            return None
+        return agent
+
     async def _compact_idle_cached_agents(self) -> int:
         """Compact warm, heavy Codex sessions after 35 minutes of inactivity.
 
-        Only cached agents are eligible: their frozen system prompt and tool
-        schemas are the exact prefix used by the preceding turns.  This keeps
-        the compaction request cache-warm, while the 50-minute upper bound
-        avoids paying a cold full-history request after the useful window.
+        Live cached agents are preferred.  After a gateway restart, the exact
+        frozen system suffix and prefix fingerprint persisted after the prior
+        turn allow a short-lived agent to be reconstructed safely.  A changed
+        prefix is skipped rather than risking a cold full-history request.
         """
         cache = getattr(self, "_agent_cache", None)
         cache_lock = getattr(self, "_agent_cache_lock", None)
@@ -22545,7 +22685,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             if a is not None and a is not _AGENT_PENDING_SENTINEL
         }
         with cache_lock:
-            cached_snapshot = list(cache.items())
+            cached_snapshot = dict(cache)
 
         try:
             store._ensure_loaded()
@@ -22553,19 +22693,14 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             return 0
 
         compacted_count = 0
-        for session_key, cached in cached_snapshot:
+        for session_key, entry in list(store._entries.items()):
+            cached = cached_snapshot.get(session_key)
             agent = cached[0] if isinstance(cached, tuple) and cached else None
-            if agent is None or agent is _AGENT_PENDING_SENTINEL:
+            rehydrated = False
+            if agent is _AGENT_PENDING_SENTINEL:
                 continue
             if id(agent) in running_ids or getattr(agent, "_idle_compaction_in_progress", False):
                 continue
-            if (
-                getattr(agent, "provider", None) != "openai-codex"
-                or getattr(agent, "api_mode", None) != "codex_responses"
-            ):
-                continue
-
-            entry = store._entries.get(session_key)
             if entry is None or entry.expiry_finalized:
                 continue
             try:
@@ -22579,6 +22714,29 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             ):
                 continue
 
+            if agent is None:
+                try:
+                    agent = self._rehydrate_idle_compaction_agent(
+                        session_key, entry
+                    )
+                except Exception:
+                    logger.warning(
+                        "Idle compaction rehydration failed for %s",
+                        session_key,
+                        exc_info=True,
+                    )
+                    continue
+                if agent is None:
+                    continue
+                rehydrated = True
+            if (
+                getattr(agent, "provider", None) != "openai-codex"
+                or getattr(agent, "api_mode", None) != "codex_responses"
+            ):
+                if rehydrated:
+                    self._release_evicted_agent_soft(agent)
+                continue
+
             compressor = getattr(agent, "context_compressor", None)
             context_length = int(getattr(compressor, "context_length", 0) or 0)
             min_tokens = max(
@@ -22587,8 +22745,12 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             )
             prompt_tokens = int(entry.last_prompt_tokens or 0)
             if prompt_tokens < min_tokens:
+                if rehydrated:
+                    self._release_evicted_agent_soft(agent)
                 continue
             if getattr(agent, "session_id", None) != entry.session_id:
+                if rehydrated:
+                    self._release_evicted_agent_soft(agent)
                 continue
 
             history = store.load_transcript(entry.session_id)
@@ -22597,6 +22759,8 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 if m.get("role") in {"user", "assistant", "tool"}
             ]
             if len(messages) < 4 or not compressor.has_content_to_compress(messages):
+                if rehydrated:
+                    self._release_evicted_agent_soft(agent)
                 continue
 
             agent._idle_compaction_in_progress = True
@@ -22671,6 +22835,8 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     agent.notice_clear_callback,
                 ) = saved_callbacks
                 agent._idle_compaction_in_progress = False
+                if rehydrated:
+                    self._release_evicted_agent_soft(agent)
 
         return compacted_count
 

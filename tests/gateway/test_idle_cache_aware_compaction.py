@@ -38,6 +38,7 @@ def _runner_and_agent(*, idle_minutes=40, prompt_tokens=80_000):
         last_prompt_tokens=prompt_tokens,
         expiry_finalized=False,
         origin=SimpleNamespace(),
+        metadata={},
     )
     compressor = SimpleNamespace(
         context_length=272_000,
@@ -113,3 +114,30 @@ async def test_idle_compaction_skips_outside_warm_heavy_window(
     assert count == 0
     assert entry.session_id == "old-session"
     assert runner.session_store.rewrites == []
+
+
+@pytest.mark.asyncio
+async def test_idle_compaction_rehydrates_agent_after_gateway_restart():
+    runner, agent, entry, key = _runner_and_agent()
+    runner._agent_cache = {}
+    entry.metadata["idle_compaction_prefix_key"] = "same-prefix"
+    entry.metadata["idle_compaction_ephemeral_prompt"] = "discord-context"
+    rehydrated = []
+    released = []
+
+    def rebuild(session_key, candidate):
+        assert session_key == key
+        assert candidate is entry
+        rehydrated.append(session_key)
+        return agent
+
+    runner._rehydrate_idle_compaction_agent = rebuild
+    runner._release_evicted_agent_soft = released.append
+
+    count = await runner._compact_idle_cached_agents()
+
+    assert count == 1
+    assert rehydrated == [key]
+    assert released == [agent]
+    assert entry.session_id == "new-session"
+    assert entry.last_prompt_tokens == 0

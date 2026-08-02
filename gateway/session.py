@@ -2520,6 +2520,26 @@ class SessionStore:
             self._save()
             return True
 
+    def set_idle_compaction_state(
+        self,
+        session_key: str,
+        *,
+        ephemeral_prompt: Optional[str],
+        prefix_key: Optional[str],
+    ) -> bool:
+        """Persist warm-prefix identity without moving the idle timestamp."""
+        with self._lock:
+            self._ensure_loaded_locked()
+            entry = self._entries.get(session_key)
+            if entry is None:
+                return False
+            entry.metadata["idle_compaction_ephemeral_prompt"] = (
+                ephemeral_prompt or None
+            )
+            entry.metadata["idle_compaction_prefix_key"] = prefix_key or None
+            self._save()
+            return True
+
     def set_model_override(
         self, session_key: str, override: Optional[Dict[str, Any]]
     ) -> None:
