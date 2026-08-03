@@ -729,6 +729,26 @@ def build_turn_context(
                     agent._persist_user_message_idx = current_turn_user_idx
 
     # ── Preflight context compression ──
+    # The Codex Responses stream occasionally completes successfully without
+    # a terminal usage object.  In that case there is no provider token count
+    # to persist for the idle watcher.  Seed a request-shaped rough estimate
+    # until real usage arrives, instead of silently recording the session as
+    # zero tokens.  Once ``last_real_prompt_tokens`` is populated this extra
+    # estimate is no longer paid on normal turns.
+    _compressor = agent.context_compressor
+    if (
+        agent.compression_enabled
+        and _compressor.last_real_prompt_tokens <= 0
+        and _compressor.last_prompt_tokens >= 0
+    ):
+        _missing_usage_estimate = estimate_request_tokens_rough(
+            messages,
+            system_prompt=active_system_prompt or "",
+            tools=agent.tools or None,
+        )
+        if _missing_usage_estimate > _compressor.last_prompt_tokens:
+            _compressor.last_prompt_tokens = _missing_usage_estimate
+
     # Gate the (expensive) full token estimate behind a cheap pre-check.
     # See ``_should_run_preflight_estimate`` for the OR semantics that fix
     # issue #27405 (a few very large messages slipping past the count gate).

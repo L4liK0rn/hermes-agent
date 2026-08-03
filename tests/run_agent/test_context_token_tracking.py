@@ -126,3 +126,27 @@ def test_codex_no_cache_fields(monkeypatch):
     agent = _make_agent(monkeypatch, "codex_responses", "openai-codex", resp)
     agent.run_conversation("hi")
     assert agent.context_compressor.last_prompt_tokens == 3000
+
+
+def test_codex_completed_response_without_usage_keeps_rough_prompt_estimate(monkeypatch):
+    resp = lambda: SimpleNamespace(
+        output=[SimpleNamespace(
+            type="message",
+            content=[SimpleNamespace(type="output_text", text="ok")],
+        )],
+        usage=None,
+        status="completed",
+        model="gpt-5-codex",
+    )
+    agent = _make_agent(
+        monkeypatch,
+        "codex_responses",
+        "openai-codex",
+        resp,
+    )
+
+    result = agent.run_conversation("hi")
+
+    assert result["completed"] is True
+    assert agent.context_compressor.last_prompt_tokens > 0
+    assert result["last_prompt_tokens"] == agent.context_compressor.last_prompt_tokens
