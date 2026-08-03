@@ -9206,6 +9206,42 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         tasks.add(task)
         task.add_done_callback(tasks.discard)
 
+    @staticmethod
+    def _release_compression_lease_after_hygiene_timeout(
+        session_db: Any,
+        session_id: str,
+        agent: Any,
+    ) -> bool:
+        """Release a cancelled hygiene worker's durable session lease.
+
+        ``CompressionCommitFence`` guarantees that a worker cancelled before
+        commit cannot mutate the session.  The worker may nevertheless remain
+        blocked in the summary-model call for a while, so waiting for its
+        executor future before releasing the SQLite lease makes the live turn
+        fail with ``CompressionSessionBusyError``.  Release is
+        holder-qualified and therefore safe against a late worker or a new
+        compressor acquiring the same session in the meantime.
+        """
+        holder = getattr(agent, "_active_compression_lock_holder", None)
+        release = getattr(session_db, "release_compression_lock", None)
+        if not holder or not callable(release):
+            return False
+        try:
+            release(session_id, holder)
+        except Exception as exc:
+            logger.warning(
+                "Failed to release the cancelled session hygiene compression "
+                "lease for session %s: %s",
+                session_id,
+                exc,
+            )
+            return False
+        logger.info(
+            "Released cancelled session hygiene compression lease for session %s",
+            session_id,
+        )
+        return True
+
     async def _cleanup_agent_resources_off_loop(
         self, agent: Any, *, context: str = ""
     ) -> None:
@@ -16235,6 +16271,18 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                                             # successful compaction as a timeout.
                                             _compressed, _ = await _hyg_future
                                         else:
+                                            # The fence won before the worker's
+                                            # commit boundary, so it cannot
+                                            # mutate the session. Release its
+                                            # durable lease now; the worker may
+                                            # still be waiting on the summary
+                                            # model and must not block the live
+                                            # turn's transcript write.
+                                            self._release_compression_lease_after_hygiene_timeout(
+                                                _hyg_session_db,
+                                                session_entry.session_id,
+                                                _hyg_agent,
+                                            )
                                             self._defer_agent_cleanup_until_future_done(
                                                 _hyg_future,
                                                 _hyg_agent,

@@ -427,7 +427,11 @@ async def test_session_hygiene_timeout_continues_to_agent_and_sets_cooldown(monk
     worker_started = threading.Event()
     release_worker = threading.Event()
     cleanup_done = threading.Event()
-    fake_db = MagicMock()
+    from hermes_state import SessionDB
+
+    real_db = SessionDB(tmp_path / "state.db")
+    real_db.create_session("sess-timeout", "telegram")
+    fake_db = MagicMock(wraps=real_db)
 
     class SlowCompressAgent:
         last_instance = None
@@ -435,6 +439,7 @@ async def test_session_hygiene_timeout_continues_to_agent_and_sets_cooldown(monk
         def __init__(self, **kwargs):
             self.session_id = kwargs.get("session_id", "fake-session")
             self._session_db = kwargs.get("session_db")
+            self._active_compression_lock_holder = None
             self._last_compaction_in_place = False
             self.context_compressor = SimpleNamespace(
                 bind_session_state=MagicMock(),
@@ -448,20 +453,28 @@ async def test_session_hygiene_timeout_continues_to_agent_and_sets_cooldown(monk
         def _compress_context(
             self, messages, *_args, commit_fence=None, **_kwargs
         ):
+            holder = f"test-hygiene-{id(self)}"
+            assert self._session_db.try_acquire_compression_lock(
+                self.session_id, holder
+            )
+            self._active_compression_lock_holder = holder
             worker_started.set()
-            assert release_worker.wait(timeout=2)
-            if commit_fence is not None and not commit_fence.begin_commit():
-                return (messages, None)
             try:
-                self._session_db.archive_and_compact(
-                    self.session_id,
-                    [{"role": "assistant", "content": "too late"}],
-                )
-                self._last_compaction_in_place = True
-                return ([{"role": "assistant", "content": "too late"}], None)
+                assert release_worker.wait(timeout=2)
+                if commit_fence is not None and not commit_fence.begin_commit():
+                    return (messages, None)
+                try:
+                    self._session_db.archive_and_compact(
+                        self.session_id,
+                        [{"role": "assistant", "content": "too late"}],
+                    )
+                    self._last_compaction_in_place = True
+                    return ([{"role": "assistant", "content": "too late"}], None)
+                finally:
+                    if commit_fence is not None:
+                        commit_fence.finish_commit()
             finally:
-                if commit_fence is not None:
-                    commit_fence.finish_commit()
+                self._session_db.release_compression_lock(self.session_id, holder)
 
     fake_run_agent = types.ModuleType("run_agent")
     fake_run_agent.AIAgent = SlowCompressAgent
@@ -548,6 +561,10 @@ async def test_session_hygiene_timeout_continues_to_agent_and_sets_cooldown(monk
     assert runner._hygiene_compression_failure_cooldowns["sess-timeout"] > time.time()
     timeout_warnings = [s for s in adapter.sent if "Context compression timed out" in s["content"]]
     assert len(timeout_warnings) == 1
+    # The cancelled worker is still blocked, but its holder must already be
+    # gone so the live turn can persist its incoming message immediately.
+    fake_db.append_message("sess-timeout", "user", "turn survived")
+    assert fake_db.get_compression_lock_holder("sess-timeout") is None
     fake_db.archive_and_compact.assert_not_called()
     SlowCompressAgent.last_instance.close.assert_not_called()
 
@@ -559,6 +576,7 @@ async def test_session_hygiene_timeout_continues_to_agent_and_sets_cooldown(monk
     # it was safe to tear down the helper agent's clients/providers.
     fake_db.archive_and_compact.assert_not_called()
     SlowCompressAgent.last_instance.close.assert_called_once()
+    real_db.close()
 
 
 @pytest.mark.asyncio
@@ -894,5 +912,4 @@ def _make_progress_runner(monkeypatch, tmp_path, agent_cls, cfg_text):
         message_id="1",
     )
     return runner, adapter, event
-
 
