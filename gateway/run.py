@@ -22657,7 +22657,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             thread_id=source.thread_id,
             gateway_session_key=session_key,
             session_db=db,
-            fallback_model=self._fallback_model,
+            fallback_model=self._refresh_fallback_model(),
         )
         agent._cached_system_prompt = stored_system_prompt
         if self._idle_compaction_prefix_key(agent) != expected_key:
