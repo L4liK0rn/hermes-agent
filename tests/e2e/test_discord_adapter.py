@@ -5,6 +5,7 @@ Covers the fix for slash commands not being recognized when sent via
 """
 
 import asyncio
+from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -153,3 +154,89 @@ class TestRepliedToMediaDispatch:
         assert event.media_urls == [cached_path]
         assert event.media_types == ["image/png"]
         assert event.message_type.value == "photo"
+
+
+class TestMentionAfterVoiceDispatch:
+    async def test_bare_mention_hydrates_immediately_preceding_same_author_audio(
+        self, discord_adapter, bot_user, monkeypatch
+    ):
+        monkeypatch.setenv("DISCORD_AUTO_THREAD", "false")
+        monkeypatch.setenv("DISCORD_HISTORY_BACKFILL", "false")
+        discord_adapter.handle_message = AsyncMock()
+        discord_adapter._cache_discord_audio = AsyncMock(return_value="/tmp/prior-voice.ogg")
+
+        author = SimpleNamespace(
+            id=11111, name="testuser", display_name="testuser", bot=False,
+        )
+        attachment = SimpleNamespace(
+            content_type="audio/ogg",
+            filename="voice-message.ogg",
+            url="https://cdn.discordapp.com/attachments/voice-message.ogg",
+            size=1234,
+            is_voice_message=lambda: True,
+        )
+        msg = make_discord_message(
+            content=f"<@{BOT_USER_ID}> comprends tu cet audio ?",
+            author=author,
+            mentions=[bot_user],
+        )
+        previous = make_discord_message(
+            content="",
+            author=author,
+            channel=msg.channel,
+            attachments=[attachment],
+        )
+        previous.created_at = msg.created_at - timedelta(seconds=10)
+
+        async def history(**kwargs):
+            yield previous
+
+        msg.channel.history = history
+
+        await discord_adapter._handle_message(msg)
+
+        discord_adapter.handle_message.assert_awaited_once()
+        event = discord_adapter.handle_message.await_args.args[0]
+        assert event.media_urls == ["/tmp/prior-voice.ogg"]
+        assert event.media_types == ["audio/ogg"]
+        assert event.message_type.value == "voice"
+
+    async def test_bare_mention_rejects_preceding_audio_from_other_author(
+        self, discord_adapter, bot_user, monkeypatch
+    ):
+        monkeypatch.setenv("DISCORD_AUTO_THREAD", "false")
+        monkeypatch.setenv("DISCORD_HISTORY_BACKFILL", "false")
+        discord_adapter.handle_message = AsyncMock()
+        discord_adapter._cache_discord_audio = AsyncMock(return_value="/tmp/wrong-author.ogg")
+
+        msg = make_discord_message(
+            content=f"<@{BOT_USER_ID}>",
+            mentions=[bot_user],
+        )
+        other_author = SimpleNamespace(
+            id=22222, name="other", display_name="other", bot=False,
+        )
+        attachment = SimpleNamespace(
+            content_type="audio/ogg",
+            filename="voice-message.ogg",
+            url="https://cdn.discordapp.com/attachments/voice-message.ogg",
+            size=1234,
+            is_voice_message=lambda: True,
+        )
+        previous = make_discord_message(
+            content="",
+            author=other_author,
+            channel=msg.channel,
+            attachments=[attachment],
+        )
+        previous.created_at = msg.created_at - timedelta(seconds=10)
+
+        async def history(**kwargs):
+            yield previous
+
+        msg.channel.history = history
+
+        await discord_adapter._handle_message(msg)
+
+        discord_adapter._cache_discord_audio.assert_not_awaited()
+        discord_adapter.handle_message.assert_not_awaited()

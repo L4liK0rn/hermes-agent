@@ -6034,6 +6034,49 @@ class DiscordAdapter(BasePlatformAdapter):
             and getattr(att, "waveform", None) is not None
         )
 
+    async def _previous_same_author_audio_attachments(self, message: Any) -> List[Any]:
+        """Return recent audio from the immediately preceding same-author message.
+
+        Discord native voice notes cannot carry a text mention. In
+        mention-gated channels users therefore commonly send the voice note and
+        then a separate mention-only message to wake the bot. Keep this
+        fallback deliberately narrow: one preceding message, same author, and
+        no more than two minutes old.
+        """
+        try:
+            previous = None
+            async for candidate in message.channel.history(
+                limit=1,
+                before=message,
+                oldest_first=False,
+            ):
+                previous = candidate
+                break
+        except Exception as exc:
+            logger.debug("[Discord] Failed to inspect preceding message for audio: %s", exc)
+            return []
+
+        if previous is None:
+            return []
+        if str(getattr(previous.author, "id", "")) != str(getattr(message.author, "id", "")):
+            return []
+
+        current_time = getattr(message, "created_at", None)
+        previous_time = getattr(previous, "created_at", None)
+        if current_time is not None and previous_time is not None:
+            try:
+                age_seconds = (current_time - previous_time).total_seconds()
+            except (TypeError, AttributeError):
+                return []
+            if age_seconds < 0 or age_seconds > 120:
+                return []
+
+        return [
+            att
+            for att in (getattr(previous, "attachments", None) or [])
+            if (getattr(att, "content_type", None) or "").startswith("audio/")
+        ]
+
     def _discord_free_response_channels(self) -> set:
         """Return Discord channel IDs/names where no bot mention is required.
 
@@ -7549,7 +7592,21 @@ class DiscordAdapter(BasePlatformAdapter):
         if resolved_reference is not None:
             referenced_attachments = list(getattr(resolved_reference, "attachments", []) or [])
 
-        all_attachments = list(message.attachments) + snapshot_attachments + referenced_attachments
+        preceding_audio_attachments = []
+        if (
+            mention_prefix
+            and not message.attachments
+            and not snapshot_attachments
+            and not referenced_attachments
+        ):
+            preceding_audio_attachments = await self._previous_same_author_audio_attachments(message)
+
+        all_attachments = (
+            list(message.attachments)
+            + snapshot_attachments
+            + referenced_attachments
+            + preceding_audio_attachments
+        )
 
         # Determine message type
         msg_type = MessageType.TEXT
