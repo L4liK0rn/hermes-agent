@@ -202,6 +202,9 @@ class LSPService:
         # introduced by the current edit.
         self._delta_baseline: Dict[str, List[Dict[str, Any]]] = {}
         self._idle_reaper_future = None
+        # Retain the upstream introspection name while the reaper itself is
+        # owned by the background-loop future.
+        self._idle_reaper_task = None
         self._idle_reaper_stopped = threading.Event()
 
         if self._enabled:
@@ -210,6 +213,7 @@ class LSPService:
                 self._idle_reaper_future = self._loop.submit(
                     self._idle_reaper_loop()
                 )
+                self._idle_reaper_task = self._idle_reaper_future
 
     @classmethod
     def create_from_config(cls) -> Optional["LSPService"]:
@@ -510,6 +514,7 @@ class LSPService:
             except Exception:  # noqa: BLE001
                 pass
             self._idle_reaper_future = None
+            self._idle_reaper_task = None
         if not completed:
             return
         self._loop.stop()
@@ -804,10 +809,14 @@ class LSPService:
         )
         if clients:
             eventlog.log_reaped(
-                [(client.server_id, client.workspace_root) for client in clients],
+                [(client.server_id, client.workspace_root) for _, client in clients],
                 self._idle_timeout,
             )
         return len(clients)
+
+    async def _reap_idle_once(self) -> int:
+        """Compatibility name for one guarded idle-reaper sweep."""
+        return await self._reap_idle_async()
 
     async def _idle_reaper_loop(self) -> None:
         """Periodically reap idle clients for the lifetime of the service."""
@@ -816,7 +825,7 @@ class LSPService:
             while True:
                 await asyncio.sleep(interval)
                 try:
-                    await self._reap_idle_async()
+                    await self._reap_idle_once()
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:  # noqa: BLE001

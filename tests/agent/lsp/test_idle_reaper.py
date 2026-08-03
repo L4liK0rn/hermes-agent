@@ -186,7 +186,7 @@ def test_create_from_config_reads_idle_timeout(monkeypatch) -> None:
 
     monkeypatch.setattr(
         config,
-        "load_config",
+        "load_config_readonly",
         lambda: {"lsp": {"enabled": False, "idle_timeout": 42}},
     )
 
