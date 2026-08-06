@@ -559,6 +559,20 @@ def _restore_or_build_system_prompt(agent, system_message, conversation_history)
 def _stored_prompt_matches_runtime(agent, prompt: str) -> bool:
     """Return False when the persisted runtime-identity lines are stale."""
 
+    # One-time migration for prompts built before the authorized-auth policy.
+    # Gateway sessions normally preserve their exact system prompt indefinitely
+    # for provider-cache affinity, so updating prompt_builder.py alone would
+    # leave existing Discord threads stuck on the obsolete absolute secret ban.
+    legacy_computer_use_secret_rule = (
+        "Do NOT type passwords, API keys, credit card numbers, or other "
+        "secrets — ever."
+    )
+    if (
+        "computer_use" in (getattr(agent, "valid_tool_names", None) or ())
+        and legacy_computer_use_secret_rule in prompt
+    ):
+        return False
+
     def line_value(label: str) -> str:
         """Last matching line wins.
 

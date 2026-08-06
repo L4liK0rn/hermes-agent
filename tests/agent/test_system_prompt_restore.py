@@ -113,6 +113,33 @@ class TestStoredPromptReuse:
         )
         assert any("stale runtime identity" in r.getMessage() for r in caplog.records)
 
+    def test_legacy_computer_use_secret_ban_forces_prompt_rebuild(self):
+        stored = (
+            "# Computer Use\n"
+            "- Do NOT type passwords, API keys, credit card numbers, or other "
+            "secrets — ever.\n"
+            "Model: test-model\n"
+            "Provider: openrouter\n"
+            "Platform: cli"
+        )
+        db = MagicMock()
+        db.get_session.return_value = {"system_prompt": stored}
+        agent = _make_agent(session_db=db, prebuilt_prompt="UPDATED_POLICY_PROMPT")
+        agent.valid_tool_names = ["computer_use"]
+
+        _restore_or_build_system_prompt(
+            agent,
+            None,
+            [{"role": "user", "content": "continue"}],
+        )
+
+        assert agent._cached_system_prompt == "UPDATED_POLICY_PROMPT"
+        agent._build_system_prompt.assert_called_once_with(None)
+        db.update_system_prompt.assert_called_once_with(
+            agent.session_id,
+            "UPDATED_POLICY_PROMPT",
+        )
+
 
 # ---------------------------------------------------------------------------
 # Legitimate fresh-build paths (no history, no DB)

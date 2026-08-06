@@ -29,6 +29,7 @@ from agent.prompt_builder import (
     OPENAI_MODEL_EXECUTION_GUIDANCE,
     PARALLEL_TOOL_CALL_GUIDANCE,
     GOOGLE_MODEL_OPERATIONAL_GUIDANCE,
+    computer_use_guidance,
     MEMORY_GUIDANCE,
     SESSION_SEARCH_GUIDANCE,
     PLATFORM_HINTS,
@@ -53,6 +54,15 @@ class TestGuidanceConstants:
     def test_session_search_guidance_is_simple_cross_session_recall(self):
         assert "relevant cross-session context exists" in SESSION_SEARCH_GUIDANCE
         assert "recent turns of the current session" not in SESSION_SEARCH_GUIDANCE
+
+    def test_computer_use_allows_explicitly_authorized_otp_entry_without_exposure(self):
+        guidance = computer_use_guidance("linux")
+
+        assert "MAY enter a credential or one-time password (OTP)" in guidance
+        assert "explicitly authorized the access" in guidance
+        assert "Do NOT type passwords" not in guidance
+        assert "Never reveal, print, log, or persist" in guidance
+        assert "never weaken or disable authentication" in guidance
 
 
 # =========================================================================
@@ -919,5 +929,4 @@ class TestParallelToolCallGuidance:
 # =========================================================================
 # Budget warning history stripping
 # =========================================================================
-
 
