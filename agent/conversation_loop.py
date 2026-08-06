@@ -1218,9 +1218,13 @@ def run_conversation(
     truncated_tool_call_retries = 0
     truncated_response_parts: List[str] = []
     compression_attempts = 0
-    # One resolved per-turn compression attempt cap, shared by every site that
-    # consumes ``compression_attempts``: the pre-API pressure gate, the
-    # overflow/413 retry handlers, and the post-tool compaction gate.
+    # One resolved consecutive compression-recovery cap, shared by every site
+    # that consumes ``compression_attempts``: the pre-API pressure gate, the
+    # overflow/413 retry handlers, and the post-tool compaction gate.  A valid
+    # provider response resets this counter: it proves the compacted request
+    # fit, so context that grows again later in the same long tool turn gets a
+    # fresh recovery budget.  The cap therefore stops ineffective retry loops,
+    # not successful rolling compactions.
     # Config-driven via compression.max_attempts (parsed + validated in
     # agent_init); default 3 preserves the prior hardcoded behavior for
     # objects without the attribute (older pickles / minimal stubs).
@@ -2616,6 +2620,15 @@ def run_conversation(
                     continue  # Retry the API call
 
                 agent._turn_received_provider_response = True
+
+                # The provider accepted the request and returned a structurally
+                # valid response.  Any compression performed before this call
+                # achieved its recovery purpose, even when the response now
+                # asks for tools or ends for another non-context reason.  Do not
+                # let successful rolling compactions exhaust a turn-wide cap;
+                # only consecutive attempts without a valid provider response
+                # remain bounded by ``max_compression_attempts``.
+                compression_attempts = 0
 
                 # Check finish_reason before proceeding
                 if agent.api_mode == "codex_responses":

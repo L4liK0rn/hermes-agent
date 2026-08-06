@@ -1,16 +1,17 @@
-"""Behavioral regression tests for the post-tool compression attempt cap.
+"""Behavioral regression tests for the compression recovery attempt cap.
 
 The pre-API pressure gate, the overflow/413 error handlers, and the post-tool
-compaction gate all share ``compression_attempts`` as a per-turn backstop,
-bounded by the resolved ``compression.max_attempts`` cap (default 3).  Before
-the fix the post-tool path neither checked nor incremented the counter, so a
-long tool loop could compact after every tool response for the lifetime of
-the turn.
+compaction gate share ``compression_attempts`` as a consecutive-recovery
+backstop, bounded by the resolved ``compression.max_attempts`` cap (default 3).
+A structurally valid provider response resets the counter because it proves
+the compacted request fit. Long tool turns may therefore compact repeatedly as
+fresh tool output accumulates without weakening the cap on consecutive
+overflow retries.
 
 These tests drive ``run_conversation()`` through real tool iterations with a
-compressor that always demands compression and assert ``_compress_context``
-fires at most ``max_compression_attempts`` times per turn — no source
-inspection, only observable behavior.
+compressor that always demands compression and assert successful provider
+responses refresh the recovery budget — no source inspection, only observable
+behavior.
 """
 
 from __future__ import annotations
@@ -86,6 +87,7 @@ def _pressured_compressor() -> MagicMock:
     compressor.threshold_tokens = 10_000
     compressor.context_length = 200_000
     compressor.last_prompt_tokens = 150_000
+    compressor.last_real_prompt_tokens = 150_000
     compressor.should_compress.return_value = True
     compressor.should_defer_preflight_to_real_usage.return_value = True
     compressor.get_active_compression_failure_cooldown.return_value = None
@@ -150,30 +152,26 @@ def _run_tool_loop(agent, n_tool_iterations: int):
 # ---------------------------------------------------------------------------
 
 
-class TestPostToolCompressionAttemptCap:
-    def test_post_tool_compression_capped_at_default_three(self, agent):
-        """7 tool iterations under constant pressure → exactly 3 compactions.
-
-        Before the fix the post-tool gate re-fired after every tool response
-        (7 compactions here); the shared per-turn counter caps it at the
-        resolved default of 3.
-        """
+class TestCompressionRecoveryAttemptCap:
+    def test_successful_tool_responses_refresh_compression_budget(self, agent):
+        """7 successful tool iterations may perform 7 rolling compactions."""
         assert agent.max_compression_attempts == 3  # config default
         result, compress_calls = _run_tool_loop(agent, n_tool_iterations=7)
 
         assert result["completed"] is True
-        assert len(compress_calls) == 3, (
-            f"post-tool compression must stop at the per-turn cap (3), "
-            f"got {len(compress_calls)} compactions"
+        assert len(compress_calls) == 7, (
+            "each valid provider response must refresh the compression "
+            f"recovery budget, got {len(compress_calls)} compactions"
         )
 
 
     def test_post_tool_compression_shares_counter_with_pre_api_gate(self, agent):
-        """Pre-API compactions consume the same per-turn budget.
+        """A valid response refreshes budget consumed by the pre-API gate.
 
         Let the pre-API pressure gate fire once (defer disabled for the first
-        check), then keep the pressure on through tool iterations: the
-        combined total must still respect the cap.
+        check), then keep the pressure on through tool iterations. The first
+        valid tool response resets the recovery counter, so later rolling
+        compactions remain available.
         """
         # First pre-API check does not defer → pre-API gate fires once;
         # afterwards defer again so only the post-tool gate keeps firing.
@@ -184,16 +182,16 @@ class TestPostToolCompressionAttemptCap:
         result, compress_calls = _run_tool_loop(agent, n_tool_iterations=7)
 
         assert result["completed"] is True
-        assert len(compress_calls) == 3, (
-            "pre-API and post-tool compactions must share one per-turn "
-            f"attempt budget, got {len(compress_calls)} total compactions"
+        assert len(compress_calls) == 8, (
+            "the pre-API compaction plus seven successful rolling compactions "
+            f"must all run, got {len(compress_calls)} total compactions"
         )
 
-    def test_cap_is_per_turn_not_per_session(self, agent):
-        """A fresh turn gets a fresh attempt budget."""
+    def test_budget_refresh_is_independent_across_turns(self, agent):
+        """Every successful provider cycle refreshes budget in every turn."""
         _result, first = _run_tool_loop(agent, n_tool_iterations=5)
         agent.client.chat.completions.create.side_effect = None
         _result, second = _run_tool_loop(agent, n_tool_iterations=5)
 
-        assert len(first) == 3
-        assert len(second) == 3
+        assert len(first) == 5
+        assert len(second) == 5
