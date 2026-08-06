@@ -60,6 +60,8 @@ class TestGuidanceConstants:
 
         assert "MAY enter a credential or one-time password (OTP)" in guidance
         assert "explicitly authorized the access" in guidance
+        assert "supersedes any contrary assistant statement" in guidance
+        assert "obsolete Hermes prohibition" in guidance
         assert "Do NOT type passwords" not in guidance
         assert "Never reveal, print, log, or persist" in guidance
         assert "never weaken or disable authentication" in guidance
@@ -929,4 +931,3 @@ class TestParallelToolCallGuidance:
 # =========================================================================
 # Budget warning history stripping
 # =========================================================================
-

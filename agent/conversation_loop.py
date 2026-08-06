@@ -569,7 +569,10 @@ def _stored_prompt_matches_runtime(agent, prompt: str) -> bool:
     )
     if (
         "computer_use" in (getattr(agent, "valid_tool_names", None) or ())
-        and legacy_computer_use_secret_rule in prompt
+        and (
+            legacy_computer_use_secret_rule in prompt
+            or "This authorized-auth policy is current and supersedes" not in prompt
+        )
     ):
         return False
 
