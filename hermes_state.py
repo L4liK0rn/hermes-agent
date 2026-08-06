@@ -2409,24 +2409,43 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                 if not self._try_runtime_fts_rebuild(exc):
                     raise
                 continue
+            except SystemError as exc:
+                # On some Python/SQLite builds, a malformed FTS5 inverted
+                # index crosses the C boundary as the generic SystemError
+                # "returned NULL without setting an exception" instead of
+                # sqlite3.DatabaseError.  It is still recoverable through
+                # the same one-shot rebuild path; otherwise the transcript
+                # write is incorrectly reported as a storage outage.
+                if not self._try_runtime_fts_rebuild(exc):
+                    raise
+                continue
 
     @staticmethod
-    def _is_fts_write_corruption_error(exc: sqlite3.DatabaseError) -> bool:
+    def _is_fts_write_corruption_error(exc: BaseException) -> bool:
         """True for the error class a corrupt FTS index raises on writes.
 
         The message varies by SQLite version: older builds raise the generic
         ``database disk image is malformed`` (covered by
         ``is_malformed_db_error``); newer builds (e.g. ubuntu-latest CI)
         raise the FTS5-specific ``fts5: corrupt structure record for table
-        "messages_fts"``. Both mean the same thing for the write path: the
-        canonical rows are fine, the FTS shadow tables are not.
+        "messages_fts"``. Some Python/SQLite combinations instead surface
+        a C-layer ``SystemError`` mentioning a ``TrackedConnection`` and
+        ``returned NULL without setting an exception``. All three forms mean
+        the same thing for the write path: the canonical rows are fine, the
+        FTS shadow tables are not.
         """
         if is_malformed_db_error(exc):
             return True
         msg = str(exc).lower()
-        return "fts5" in msg and "corrupt" in msg
+        if "fts5" in msg and "corrupt" in msg:
+            return True
+        return (
+            isinstance(exc, SystemError)
+            and "trackedconnection" in msg
+            and "returned null without setting an exception" in msg
+        )
 
-    def _try_runtime_fts_rebuild(self, exc: sqlite3.DatabaseError) -> bool:
+    def _try_runtime_fts_rebuild(self, exc: BaseException) -> bool:
         """One-shot in-place FTS rebuild after a corrupt-index write failure.
 
         Returns True when a rebuild was performed and the failed write should
@@ -2461,6 +2480,7 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                 "In-place FTS rebuild failed (%s); the database needs the "
                 "full offline repair path (repair_state_db_schema).",
                 rebuild_exc,
+                exc_info=True,
             )
             return False
         if not rebuilt:
@@ -4029,6 +4049,7 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                 logger.warning(
                     "async token accounting: apply failed (session=%s): %s",
                     session_id, exc,
+                    exc_info=True,
                 )
 
     def _coalesce_token_deltas(

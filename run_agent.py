@@ -2190,7 +2190,7 @@ class AIAgent:
             # Force a full re-scan on the next flush: an exception mid-loop
             # leaves messages with mixed dispositions.
             self._db_flush_scan_prefix = None
-            logger.warning("Session DB append_message failed: %s", e)
+            logger.warning("Session DB append_message failed: %s", e, exc_info=True)
             return False
 
     def _get_messages_up_to_last_assistant(self, messages: List[Dict]) -> List[Dict]:

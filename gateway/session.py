@@ -3133,6 +3133,10 @@ class SessionStore:
                 "messages_fts",
                 "no such table: messages_fts",
             )
+        ) or (
+            isinstance(exc, SystemError)
+            and "trackedconnection" in text
+            and "returned null without setting an exception" in text
         )
 
     def _rebuild_fts_once(self) -> bool:
@@ -3151,7 +3155,7 @@ class SessionStore:
         try:
             rebuilt = db.rebuild_fts()
         except Exception as exc:
-            logger.warning("Session DB FTS rebuild failed: %s", exc)
+            logger.warning("Session DB FTS rebuild failed: %s", exc, exc_info=True)
             return False
         if rebuilt:
             logger.warning(

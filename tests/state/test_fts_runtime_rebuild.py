@@ -71,6 +71,40 @@ class TestRuntimeFtsRebuild:
         assert not SessionDB._is_fts_write_corruption_error(
             sqlite3.DatabaseError("no such table: nothing_fts_related")
         )
+        assert SessionDB._is_fts_write_corruption_error(
+            SystemError(
+                "<hermes_cli.sqlite_safe_read.TrackedConnection object at "
+                "0x1234> returned NULL without setting an exception"
+            )
+        )
+
+    def test_systemerror_from_tracked_connection_triggers_rebuild_retry(
+        self, db, monkeypatch
+    ):
+        """Some SQLite/CPython builds hide malformed FTS5 as SystemError."""
+        if not db._fts_enabled:
+            pytest.skip("FTS5 unavailable in this build")
+
+        rebuilds = []
+        monkeypatch.setattr(
+            db,
+            "rebuild_fts",
+            lambda: rebuilds.append("rebuild") or 1,
+        )
+        attempts = []
+
+        def write_once_then_succeed(_conn):
+            attempts.append("write")
+            if len(attempts) == 1:
+                raise SystemError(
+                    "<hermes_cli.sqlite_safe_read.TrackedConnection object at "
+                    "0x1234> returned NULL without setting an exception"
+                )
+            return "ok"
+
+        assert db._execute_write(write_once_then_succeed) == "ok"
+        assert attempts == ["write", "write"]
+        assert rebuilds == ["rebuild"]
 
     def test_append_self_heals_after_fts_corruption(self, db, tmp_path):
         if not db._fts_enabled:
@@ -166,5 +200,4 @@ class TestRuntimeFtsRebuild:
         _corrupt_fts(tmp_path / "state.db")
         with pytest.raises(sqlite3.DatabaseError):
             db.append_message("s1", "user", "second corruption")
-
 
