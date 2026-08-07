@@ -73,6 +73,9 @@ _IDLE_COMPACTION_AFTER_SECS = 35.0 * 60.0
 _IDLE_COMPACTION_MAX_AGE_SECS = 50.0 * 60.0
 _IDLE_COMPACTION_MIN_PROMPT_TOKENS = 32_000
 _IDLE_COMPACTION_CONTEXT_RATIO = 0.12
+_IDLE_COMPACTION_SUCCESS_NOTICE = (
+    "💤 Compaction effectuée pour cette activité — prête à reprendre."
+)
 _PLATFORM_CONNECT_TIMEOUT_SECS_DEFAULT = 30.0
 # Telegram cold polling now proves one real getUpdates round trip before connect
 # returns. Leave enough outer budget for initialize/deleteWebhook/start_polling
@@ -13164,11 +13167,22 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
 
 
-    async def _deliver_platform_notice(self, source, content: str) -> None:
-        """Deliver a setup/operational notice using platform-specific privacy rules."""
+    async def _deliver_platform_notice(
+        self,
+        source,
+        content: str,
+        *,
+        non_conversational: bool = False,
+    ) -> bool:
+        """Deliver a setup/operational notice using platform-specific privacy rules.
+
+        ``non_conversational`` is used for lifecycle messages that should be
+        visible in the channel without becoming a reply, mention, or session
+        turn (for example, successful idle compaction).
+        """
         adapter = self._adapter_for_source(source)
         if not adapter:
-            return
+            return False
 
         config = getattr(self, "config", None)
         if (
@@ -13180,13 +13194,18 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 "Skipping Slack platform notice for configured ignored channel %s",
                 getattr(source, "chat_id", None),
             )
-            return
+            return False
 
         notice_delivery = "public"
         if config and hasattr(config, "get_notice_delivery"):
             notice_delivery = config.get_notice_delivery(source.platform)
 
         metadata = self._thread_metadata_for_source(source)
+        if non_conversational:
+            metadata = _non_conversational_metadata(
+                metadata,
+                platform=getattr(source, "platform", None),
+            )
         if notice_delivery == "private" and getattr(source, "user_id", None):
             try:
                 result = await adapter.send_private_notice(
@@ -13196,7 +13215,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     metadata=metadata,
                 )
                 if getattr(result, "success", False):
-                    return
+                    return True
             except Exception:
                 logger.debug(
                     "[%s] send_private_notice failed, falling back to public",
@@ -13204,7 +13223,8 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     exc_info=True,
                 )
 
-        await adapter.send(source.chat_id, content, metadata=metadata)
+        result = await adapter.send(source.chat_id, content, metadata=metadata)
+        return bool(getattr(result, "success", False))
 
     async def _resolve_async_delegation_session(
         self,
@@ -22863,6 +22883,31 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                         entry.origin,
                         entry,
                         reason="idle-compaction",
+                    )
+                try:
+                    notice_sent = await self._deliver_platform_notice(
+                        entry.origin,
+                        _IDLE_COMPACTION_SUCCESS_NOTICE,
+                        non_conversational=True,
+                    )
+                    if not notice_sent:
+                        logger.warning(
+                            "Idle compaction succeeded but completion notice was not delivered for %s",
+                            session_key,
+                        )
+                    else:
+                        logger.info(
+                            "Idle compaction completion notice sent: key=%s",
+                            session_key,
+                        )
+                except Exception:
+                    # The transcript is already safely compacted. A Discord
+                    # outage must not turn that durable success into a false
+                    # compaction failure or trigger a retry of the summary.
+                    logger.warning(
+                        "Idle compaction succeeded but completion notice failed for %s",
+                        session_key,
+                        exc_info=True,
                     )
                 logger.info(
                     "Idle cache-aware compaction done: key=%s session=%s->%s "
