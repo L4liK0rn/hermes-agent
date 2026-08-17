@@ -43,11 +43,31 @@ class SessionSearchMixin:
             self._merge_fts_incrementally(
                 max_pages=self._FTS_MERGE_MAX_PAGES_PER_INDEX
             )
-        except sqlite3.Error as exc:
-            # Routine maintenance is best effort, but unexpected SQLite errors
-            # must remain visible instead of being silently mistaken for an
-            # optional missing index.
-            logger.warning("FTS incremental merge failed: %s", exc)
+        except Exception as exc:
+            # This runs after the caller's transaction has committed. Never let
+            # a maintenance failure escape into _execute_write(): its retry loop
+            # would execute the already-committed write a second time.
+            rebuilt = False
+            try:
+                classify_corruption = getattr(
+                    self, "_is_fts_write_corruption_error"
+                )
+                attempt_rebuild = getattr(self, "_try_runtime_fts_rebuild")
+                if classify_corruption(exc):
+                    rebuilt = attempt_rebuild(
+                        exc, retry_committed_write=False
+                    )
+            except Exception as rebuild_exc:
+                # Recovery is also post-commit best effort. Its own failure
+                # cannot change the result of the transaction that already
+                # succeeded.
+                logger.warning(
+                    "FTS post-commit recovery failed; committed write was "
+                    "preserved: %s",
+                    rebuild_exc,
+                )
+            if not rebuilt:
+                logger.warning("FTS incremental merge failed: %s", exc)
 
     def fts_rebuild_status(self) -> Optional[Dict[str, Any]]:
         """Return deferred-rebuild progress, or None when no rebuild pending.
@@ -1765,6 +1785,14 @@ class SessionSearchMixin:
             # teardown) — in every case the table is not queryable.
             return False
 
+    def _fts_schema_table_exists(self, name: str) -> bool:
+        """True if an FTS table is declared, without querying its index."""
+        conn = getattr(self, "_conn")
+        return conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1",
+            (name,),
+        ).fetchone() is not None
+
     def optimize_fts(self) -> int:
         """Merge fragmented FTS5 b-tree segments into one per index.
 
@@ -1820,7 +1848,11 @@ class SessionSearchMixin:
         rebuilt = 0
         with self._lock:
             for tbl in self._FTS_TABLES:
-                if not self._fts_table_exists(tbl):
+                # A malformed inverted index can make even ``SELECT ... LIMIT
+                # 0`` cross the SQLite C boundary as SystemError. Schema
+                # presence is sufficient for the FTS5 rebuild command and does
+                # not touch the corrupt index pages.
+                if not self._fts_schema_table_exists(tbl):
                     continue
                 try:
                     self._conn.execute(
@@ -1828,7 +1860,7 @@ class SessionSearchMixin:
                     )
                     self._conn.commit()
                     rebuilt += 1
-                except sqlite3.OperationalError as exc:
+                except (sqlite3.Error, SystemError) as exc:
                     self._conn.rollback()
                     logger.warning(
                         "FTS rebuild failed for %s: %s", tbl, exc

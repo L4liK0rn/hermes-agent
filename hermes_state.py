@@ -2445,12 +2445,21 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
             and "returned null without setting an exception" in msg
         )
 
-    def _try_runtime_fts_rebuild(self, exc: BaseException) -> bool:
+    def _try_runtime_fts_rebuild(
+        self,
+        exc: BaseException,
+        *,
+        retry_committed_write: bool = True,
+    ) -> bool:
         """One-shot in-place FTS rebuild after a corrupt-index write failure.
 
         Returns True when a rebuild was performed and the failed write should
         be retried; False when the error isn't the FTS-corruption class, FTS
         is disabled, or a rebuild was already attempted for this instance.
+
+        ``retry_committed_write`` is False for post-commit maintenance. In that
+        path the rebuild repairs search only; the successful write must never
+        be executed again.
 
         Delegates to :meth:`rebuild_fts` (the FTS5 ``'rebuild'`` command —
         index rewritten from the canonical messages table, zero message-row
@@ -2468,10 +2477,11 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         if not self._is_fts_write_corruption_error(exc):
             return False
         self._fts_runtime_rebuild_attempted = True
+        phase = "post-commit FTS maintenance" if not retry_committed_write else "write"
         logger.warning(
-            "state.db write failed with an FTS-corruption error (%s) — "
+            "state.db %s failed with an FTS-corruption error (%s) — "
             "attempting one-shot in-place FTS rebuild; canonical message "
-            "rows are preserved.", exc,
+            "rows are preserved.", phase, exc,
         )
         try:
             rebuilt = self.rebuild_fts()
@@ -2489,10 +2499,17 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                 "the full offline repair path (repair_state_db_schema)."
             )
             return False
-        logger.warning(
-            "state.db FTS indexes rebuilt in place (%d); retrying the failed write.",
-            rebuilt,
-        )
+        if retry_committed_write:
+            logger.warning(
+                "state.db FTS indexes rebuilt in place (%d); retrying the failed write.",
+                rebuilt,
+            )
+        else:
+            logger.warning(
+                "state.db FTS indexes rebuilt in place (%d) after post-commit "
+                "maintenance failure; the committed write was not replayed.",
+                rebuilt,
+            )
         return True
 
     def _try_wal_checkpoint(self) -> None:

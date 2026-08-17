@@ -106,6 +106,93 @@ class TestRuntimeFtsRebuild:
         assert attempts == ["write", "write"]
         assert rebuilds == ["rebuild"]
 
+    def test_post_commit_merge_systemerror_never_replays_committed_write(
+        self, db, monkeypatch
+    ):
+        """Best-effort FTS maintenance runs after COMMIT and must not replay fn."""
+        if not db._fts_enabled:
+            pytest.skip("FTS5 unavailable in this build")
+
+        db._FTS_MERGE_EVERY_N_WRITES = 1
+        attempts = []
+        rebuilds = []
+        monkeypatch.setattr(
+            db,
+            "_merge_fts_incrementally",
+            lambda **_kwargs: (_ for _ in ()).throw(
+                SystemError(
+                    "<hermes_cli.sqlite_safe_read.TrackedConnection object at "
+                    "0x1234> returned NULL without setting an exception"
+                )
+            ),
+        )
+        monkeypatch.setattr(
+            db,
+            "rebuild_fts",
+            lambda: rebuilds.append("rebuild") or 1,
+        )
+
+        def committed_write(conn):
+            attempts.append("write")
+            conn.execute(
+                "INSERT INTO state_meta(key, value) VALUES('committed-once', '1')"
+            )
+            return "ok"
+
+        assert db._execute_write(committed_write) == "ok"
+        assert attempts == ["write"]
+        assert rebuilds == ["rebuild"]
+        assert db.get_meta("committed-once") == "1"
+
+    def test_post_commit_rebuild_failure_never_replays_committed_write(
+        self, db, monkeypatch
+    ):
+        """Even failure of the repair path cannot invalidate an earlier COMMIT."""
+        if not db._fts_enabled:
+            pytest.skip("FTS5 unavailable in this build")
+
+        db._FTS_MERGE_EVERY_N_WRITES = 1
+        attempts = []
+        monkeypatch.setattr(
+            db,
+            "_merge_fts_incrementally",
+            lambda **_kwargs: (_ for _ in ()).throw(
+                sqlite3.DatabaseError("database disk image is malformed")
+            ),
+        )
+        monkeypatch.setattr(
+            db,
+            "_try_runtime_fts_rebuild",
+            lambda *_args, **_kwargs: (_ for _ in ()).throw(
+                RuntimeError("repair path failed")
+            ),
+        )
+
+        def committed_write(conn):
+            attempts.append("write")
+            conn.execute(
+                "INSERT INTO state_meta(key, value) VALUES('survives-repair-failure', '1')"
+            )
+            return "ok"
+
+        assert db._execute_write(committed_write) == "ok"
+        assert attempts == ["write"]
+        assert db.get_meta("survives-repair-failure") == "1"
+
+    def test_rebuild_does_not_probe_corrupt_fts_vtable(self, db, monkeypatch):
+        """Rebuild must use schema presence, not a query of the corrupt vtable."""
+        if not db._fts_enabled:
+            pytest.skip("FTS5 unavailable in this build")
+
+        def corrupt_vtable_probe(_name):
+            raise SystemError(
+                "<hermes_cli.sqlite_safe_read.TrackedConnection object at "
+                "0x1234> returned NULL without setting an exception"
+            )
+
+        monkeypatch.setattr(db, "_fts_table_exists", corrupt_vtable_probe)
+        assert db.rebuild_fts() >= 1
+
     def test_append_self_heals_after_fts_corruption(self, db, tmp_path):
         if not db._fts_enabled:
             pytest.skip("FTS5 unavailable in this build")
